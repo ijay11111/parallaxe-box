@@ -767,8 +767,22 @@ async fn run_check(registry: &Registry, args: CheckArgs) -> ExitCode {
     let transport = if options.fixture.is_some() {
         None
     } else {
+        // beta2 A1/A2：先纯本地预检（零发包），确定本次获准范围与预算；
+        // 再把获准主机交给网络准备，避免准备阶段接触未获准端点。
+        let preflight = match runtime::preflight_gate(registry, &options) {
+            Ok(p) => p,
+            Err(error) => return print_error(&error),
+        };
+        emit!(
+            writeln,
+            stderr,
+            "运行前预检：本次获准 {} 项、跳过 {} 项、准备主机 {} 个（零发包）",
+            preflight.manifest.admitted_ids.len(),
+            preflight.manifest.skipped.len(),
+            preflight.manifest.prepared_hosts.len()
+        );
         // 有界代理探测/模式求值：在产生目标 HTTP 请求前完成；`--plan` 已在上面返回。
-        let prep = match runtime::prepare_network(registry, &options).await {
+        let prep = match runtime::prepare_network_for(&preflight.manifest, &options).await {
             Ok(prep) => prep,
             Err(error) => return print_error(&error),
         };
@@ -2136,6 +2150,7 @@ fn main() -> ExitCode {
     // Android / iOS 无桌面 GUI，无参数时保留原来的“缺少子命令”提示。
     #[cfg(all(feature = "gui", not(any(target_os = "android", target_os = "ios"))))]
     let wants_gui = !cli.selftest
+        && std::env::var_os("PARALLAXE_CLI_TEST_NO_GUI").is_none()
         && matches!(cli.command, None | Some(Command::Gui));
     #[cfg(not(all(feature = "gui", not(any(target_os = "android", target_os = "ios")))))]
     let wants_gui = matches!(cli.command, Some(Command::Gui));

@@ -277,21 +277,30 @@ pub async fn prepare_network(
     registry: &Registry,
     options: &CheckOptions,
 ) -> Result<crate::proxy::NetworkPrep, ConfigError> {
-    let selection = registry.select(
-        options.profile.as_deref(),
-        &options.groups,
-        &options.targets,
-        options.full,
-    )?;
-    let mut hosts: Vec<String> = Vec::new();
-    let mut seen = HashSet::new();
-    for id in &selection.ids {
-        if let Some(target) = registry.get(id) {
-            let host = target.host().to_ascii_lowercase();
-            if seen.insert(host.clone()) {
-                hosts.push(host);
-            }
-        }
+    // beta2 A2：先本地预检，只准备「已获准」目标的主机。
+    // 零准入时 prepared_hosts 为空，proxy::prepare 不接触任何目标端点。
+    let now = time::OffsetDateTime::now_utc();
+    let preflight = crate::manifest::preflight(registry, options, now)?;
+    prepare_network_for(&preflight.manifest, options).await
+}
+
+/// 用已产生的 RunManifest 准备网络（CLI/GUI 可在预算确认后显式调用）。
+/// 只接触 manifest.prepared_hosts，绝不使用全选集主机。
+pub async fn prepare_network_for(
+    manifest: &crate::RunManifest,
+    options: &CheckOptions,
+) -> Result<crate::proxy::NetworkPrep, ConfigError> {
+    let hosts = crate::manifest::admitted_hosts(manifest);
+    if hosts.is_empty() {
+        // beta2 A2：零获准目标时完全跳过 prepare——包括 Auto 的候选端口探测、
+        // CONNECT 握手与 PAC 下载。返回直连占位即可；没有目标会被尝试。
+        return Ok(crate::proxy::NetworkPrep {
+            default_proxy: None,
+            routes: std::collections::HashMap::new(),
+            path_label: "NONE".to_string(),
+            note: "预检：本次无获准目标，未准备任何网络路径（零发包）".to_string(),
+            candidates: Vec::new(),
+        });
     }
     crate::proxy::prepare(
         options.proxy_mode,
@@ -300,6 +309,29 @@ pub async fn prepare_network(
         &hosts,
     )
     .await
+}
+
+/// beta2 A1/A2 预检门禁：纯本地判定准入与预算，不发任何网络请求。
+/// CLI/GUI 必须在 prepare_network 之前调用；只阻断「超预算未确认」。
+///
+/// 零准入**不阻断**：核心仍会产出零发包报告（退出码 3），这是软件的核心价值。
+/// 但零准入时 prepared_hosts 为空，prepare 不会接触任何端点——满足 A2。
+pub fn preflight_gate(
+    registry: &Registry,
+    options: &CheckOptions,
+) -> Result<crate::Preflight, ConfigError> {
+    let now = time::OffsetDateTime::now_utc();
+    let preflight = crate::manifest::preflight(registry, options, now)?;
+    if preflight.requires_confirmation {
+        return Err(ConfigError::field(
+            "budget",
+            format!(
+                "本次将新建 {} 个连接，超过安全预算 {}；请先预览并显式确认",
+                preflight.manifest.admission_count, SAFE_NEW_CONNECTION_BUDGET
+            ),
+        ));
+    }
+    Ok(preflight)
 }
 
 /// 目录顺序的覆盖快照：已覆盖 + 未覆盖（已选/未选），每个 ID 恰出现一次。

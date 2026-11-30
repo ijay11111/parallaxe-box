@@ -879,28 +879,56 @@ fn render_scrollable_target_groups(
 
                     // 再渲染内置分组
                     for grp in &builtin_groups {
-                        let header = format!("{} · {}", grp.title, grp.items.len());
-                        egui::CollapsingHeader::new(
-                            RichText::new(header)
-                                .size(FONT_BODY)
-                                .strong()
-                                .color(p.text_primary),
-                        )
-                        .id_salt(("check_builtin_group", &grp.id, selected_profile))
-                        .default_open(grp.default_open)
-                        .show(ui, |ui| {
-                            for target in &grp.items {
-                                render_target_row(
-                                    ui,
-                                    target,
-                                    checked_targets,
-                                    active_scope_ids.contains(target.id()),
-                                    p,
-                                    is_narrow,
-                                    show_tech,
-                                    actions,
-                                );
+                        // beta2 UI：组头三态复选（全选/部分/未选），与展开箭头分离。
+                        // 只操作当前可见成员并按 ID 去重；搜索只过滤视图，不隐式改选集。
+                        let member_ids: BTreeSet<String> =
+                            grp.items.iter().map(|t| t.id().to_string()).collect();
+                        let selected_count = member_ids
+                            .iter()
+                            .filter(|id| checked_targets.contains(*id))
+                            .count();
+                        let all_selected =
+                            !member_ids.is_empty() && selected_count == member_ids.len();
+                        let partially_selected = selected_count > 0 && !all_selected;
+                        let mut group_checked = all_selected;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = SPACE_2;
+                            let cb = egui::Checkbox::new(&mut group_checked, "")
+                                .indeterminate(partially_selected);
+                            if ui.add(cb).clicked() {
+                                if all_selected || partially_selected {
+                                    for id in &member_ids {
+                                        checked_targets.remove(id);
+                                    }
+                                } else {
+                                    for id in &member_ids {
+                                        checked_targets.insert(id.clone());
+                                    }
+                                }
                             }
+                            let header = format!("{} · {}", grp.title, grp.items.len());
+                            egui::CollapsingHeader::new(
+                                RichText::new(header)
+                                    .size(FONT_BODY)
+                                    .strong()
+                                    .color(p.text_primary),
+                            )
+                            .id_salt(("check_builtin_group", &grp.id, selected_profile))
+                            .default_open(grp.default_open)
+                            .show(ui, |ui| {
+                                for target in &grp.items {
+                                    render_target_row(
+                                        ui,
+                                        target,
+                                        checked_targets,
+                                        active_scope_ids.contains(target.id()),
+                                        p,
+                                        is_narrow,
+                                        show_tech,
+                                        actions,
+                                    );
+                                }
+                            });
                         });
                     }
 

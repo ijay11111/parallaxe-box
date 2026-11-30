@@ -57,11 +57,27 @@ def validate_artifact(path: Path, expected: bytes) -> list[str]:
     if path.suffix == ".zip":
         members = zip_binary_members(path)
         if path.name.endswith("-web.zip"):
-            if not any(name.endswith(".wasm") for name, _ in members):
-                errors.append("Web 包缺少 .wasm")
+            # beta2 F3：入口引用的 WASM 必须唯一，且带本次期望的编译期标记。
+            # 不能只检查「任一 wasm 含标记」——源码模式与发行模式混装时旧校验会误放行。
             with zipfile.ZipFile(path) as archive:
-                if not any(name.endswith("index.html") for name in archive.namelist()):
+                names = archive.namelist()
+                if "index.html" not in names:
                     errors.append("Web 包缺少 index.html")
+                    return errors
+                html = archive.read("index.html").decode("utf-8", errors="replace")
+                referenced = sorted(set(re.findall(r"[\w.-]+_bg\.wasm", html)))
+                wasm_members = sorted(n for n in names if n.endswith(".wasm"))
+                if not referenced:
+                    errors.append("Web 入口没有引用任何 .wasm")
+                if len(referenced) != 1:
+                    errors.append(f"Web 入口引用了多个 WASM：{referenced}")
+                if len(wasm_members) != 1:
+                    errors.append(f"Web 包含多个 WASM（应只含入口可达的那一个）：{wasm_members}")
+                if referenced and referenced[0] not in wasm_members:
+                    errors.append(f"Web 入口引用的 WASM 不在包内：{referenced[0]}")
+                for name in referenced:
+                    if name in wasm_members and expected not in archive.read(name):
+                        errors.append(f"Web 入口 WASM 缺少标记：{expected.decode('ascii')}")
         elif "-android-" in path.name:
             if not any(name == "classes.dex" for name, _ in members):
                 errors.append("APK 缺少 classes.dex")

@@ -10,8 +10,11 @@ fn exe() -> &'static str {
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
+    // GUI 构建下无参数会启动原生窗口；端到端测试不应打开窗口，
+    // 用测试专用环境变量让无参数路径走原来的「缺少子命令」退出语义。
     let output = Command::new(exe())
         .args(args)
+        .env("PARALLAXE_CLI_TEST_NO_GUI", "1")
         .output()
         .expect("运行 parallaxe");
     (
@@ -175,14 +178,10 @@ fn selftest_shortcut_and_help_exit_zero() {
     let (code, stdout, _) = run(&["--help"]);
     assert_eq!(code, 0);
     assert!(stdout.contains("parallaxe"));
-    // 无参数：GUI 构建默认进入图形界面（双击 exe 的体验）；headless 构建仍报用法错误。
-    // GUI 在无显示环境可能立即退出，但退出码应为 0（成功进入启动路径）。
+    // 无参数：真实双击进 GUI（体验修复保留）；测试用 PARALLAXE_CLI_TEST_NO_GUI
+    // 走原来的用法错误路径，避免端到端测试打开原生窗口而挂起。
     let (code, _, _) = run(&[]);
-    if cfg!(feature = "gui") {
-        assert_eq!(code, 0, "GUI 构建无参数应默认进入 GUI");
-    } else {
-        assert_eq!(code, 1, "headless 构建缺少子命令属于用法错误");
-    }
+    assert_eq!(code, 1, "测试模式下缺少子命令属于用法错误");
 }
 
 #[test]

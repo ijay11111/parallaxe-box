@@ -402,13 +402,23 @@ async fn worker_loop(
                 let transport: Option<Arc<dyn Transport>> = if options.fixture.is_some() {
                     None
                 } else {
-                    let prep = match runtime::prepare_network(&registry, &options).await {
-                        Ok(prep) => prep,
+                    // beta2 A1/A2：纯本地预检 → 预算/准入确认 → 只准备获准主机。
+                    // 零准入与超预算在建立任何传输层之前就结束。
+                    let preflight = match runtime::preflight_gate(&registry, &options) {
+                        Ok(p) => p,
                         Err(err) => {
                             send(WorkerMessage::CommandError(err.to_string()));
                             continue;
                         }
                     };
+                    let prep =
+                        match runtime::prepare_network_for(&preflight.manifest, &options).await {
+                            Ok(prep) => prep,
+                            Err(err) => {
+                                send(WorkerMessage::CommandError(err.to_string()));
+                                continue;
+                            }
+                        };
                     options.proxy_path = Some(prep.path_label);
                     options.proxy_note = Some(prep.note);
                     match HttpTransport::new(prep.default_proxy, None) {

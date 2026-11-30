@@ -392,6 +392,9 @@ impl HttpTransport {
         let mut final_truncated = false;
         let mut first_byte_ms: Option<u64> = None;
         let max_hops = request.max_redirects.min(HARD_LIMITS.max_redirects);
+        // beta2 B1：跳转主机校验用的原主机与目标 ID（async 块内借 request 会冲突）。
+        let redirect_origin_id = request.target_id.clone();
+        let redirect_origin_host = request.host.clone();
         let hop_result: Result<(), TransportError> = async {
             for hop in 0..=max_hops {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -469,13 +472,26 @@ impl HttpTransport {
                 let is_redirect = (300..400).contains(&status);
                 // 按目标声明的 max_redirects 跟随跳转（含跨域到 accounts 登录展示页）；
                 // 只跟 HTTPS、不登录、无 Cookie，跳转链记入 attempts。
+                // beta2 B1：每一跳的目的主机必须仍在允许范围内（同主机/子域，
+                // 或内置 Google 目标的官方域族），否则停止并记录拦截原因。
                 let next = location.as_deref().and_then(|loc| {
                     let joined = reqwest::Url::parse(loc)
                         .or_else(|_| {
                             reqwest::Url::parse(&current_url).and_then(|base| base.join(loc))
                         })
                         .ok()?;
-                    (joined.scheme() == "https").then_some(joined.to_string())
+                    if joined.scheme() != "https" {
+                        return None;
+                    }
+                    let next_host = joined.host_str()?.to_ascii_lowercase();
+                    if !redirect_host_allowed(
+                        &redirect_origin_id,
+                        &redirect_origin_host,
+                        &next_host,
+                    ) {
+                        return None;
+                    }
+                    Some(joined.to_string())
                 });
                 final_status = status;
                 final_body = body;
@@ -831,6 +847,33 @@ pub fn is_private_destination(host: &str) -> bool {
             .trim_matches(['[', ']'])
             .parse()
             .is_ok_and(is_private_ip)
+}
+
+/// beta2 B1：跳转目的主机是否仍在允许范围。
+///
+/// - 本机/私有地址一律拒绝（SSRF 边界）；
+/// - 内置 Google 目标：允许 google.com 及官方登录/静态资源域族；
+/// - 自定义/对照目标：只允许原主机本身或其子域（不得借跳转扩大到第三方）。
+fn redirect_host_allowed(target_id: &str, original_host: &str, next_host: &str) -> bool {
+    if is_private_destination(next_host) {
+        return false;
+    }
+    let next = next_host.trim_end_matches('.');
+    let orig = original_host.trim_end_matches('.').to_ascii_lowercase();
+    if next == orig || next.ends_with(&format!(".{orig}")) {
+        return true;
+    }
+    if target_id.starts_with("google.") {
+        return [
+            "google.com",
+            "googleusercontent.com",
+            "gstatic.com",
+            "googleapis.com",
+        ]
+        .iter()
+        .any(|suffix| next == *suffix || next.ends_with(&format!(".{suffix}")));
+    }
+    false
 }
 
 fn is_private_ip(address: std::net::IpAddr) -> bool {
