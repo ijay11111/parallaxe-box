@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use parallaxe_core::contracts::{
@@ -236,6 +236,8 @@ pub struct CommandBus {
     rx: mpsc::Receiver<WorkerMessage>,
     cancel_flag: Arc<AtomicBool>,
     cancel_tx: tokio::sync::watch::Sender<bool>,
+    /// beta2 C2：当前活动 run_id，供取消请求在入队前校验归属。
+    active_run_id: Arc<Mutex<Option<String>>>,
     seq_counter: Arc<AtomicU64>,
     _handle: Option<thread::JoinHandle<()>>,
 }
@@ -249,6 +251,8 @@ impl CommandBus {
         let worker_cancel = Arc::clone(&cancel_flag);
         let (cancel_tx, _cancel_rx) = tokio::sync::watch::channel(false);
         let worker_cancel_tx = cancel_tx.clone();
+        let active_run_id = Arc::new(Mutex::new(None::<String>));
+        let worker_active_run = Arc::clone(&active_run_id);
         let seq_counter = Arc::new(AtomicU64::new(1));
         let worker_seq = Arc::clone(&seq_counter);
 
@@ -275,6 +279,7 @@ impl CommandBus {
                     msg_tx,
                     worker_cancel,
                     worker_cancel_tx,
+                    worker_active_run,
                     worker_seq,
                     wake,
                 ));
@@ -286,6 +291,7 @@ impl CommandBus {
             rx: msg_rx,
             cancel_flag,
             cancel_tx,
+            active_run_id,
             seq_counter,
             _handle: handle,
         }
@@ -299,10 +305,17 @@ impl CommandBus {
     }
 
     /// 提交命令到后台工作线程。
+    ///
+    /// beta2 C2：取消信号必须**立即**翻转 watch 才能打断正在 await 的 run
+    /// （Worker 在 run 期间无法处理队列消息）。用共享的 active_run_id 校验，
+    /// 只有匹配当前 run 才翻转；旧 run / 未知 run 的迟到取消被忽略。
     pub fn send(&self, command: GuiCommand) -> bool {
-        if let GuiCommand::CancelRun { .. } = &command {
-            self.cancel_flag.store(true, Ordering::SeqCst);
-            let _ = self.cancel_tx.send_replace(true);
+        if let GuiCommand::CancelRun { run_id } = &command {
+            let active = self.active_run_id.lock().ok().and_then(|g| g.clone());
+            if active.as_deref() == Some(run_id.as_str()) {
+                self.cancel_flag.store(true, Ordering::SeqCst);
+                let _ = self.cancel_tx.send_replace(true);
+            }
         }
         self.tx.send(command).is_ok()
     }
@@ -324,12 +337,16 @@ impl Drop for CommandBus {
     }
 }
 
+// 内部 Worker 需要同时持有注入的运行时句柄、取消通道与活动 run 状态；
+// 这些是显式依赖而非用户可配参数，合并成结构体会掩盖生命周期关系。
+#[allow(clippy::too_many_arguments)]
 async fn worker_loop(
     mut registry: Registry,
     cmd_rx: mpsc::Receiver<GuiCommand>,
     msg_tx: mpsc::Sender<WorkerMessage>,
     cancel_flag: Arc<AtomicBool>,
     cancel_tx: tokio::sync::watch::Sender<bool>,
+    active_run_id: Arc<Mutex<Option<String>>>,
     seq_counter: Arc<AtomicU64>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -382,13 +399,20 @@ async fn worker_loop(
                 }
             }
             GuiCommand::CancelRun { run_id } => {
-                // OPT-1：通过 watch::Sender<bool> 驱动 core::runtime::run_check_streaming 实时中断探测。
-                cancel_flag.store(true, Ordering::SeqCst);
-                let _ = cancel_tx.send_replace(true);
-                send(WorkerMessage::CancelAck {
-                    run_id,
-                    status: "CANCEL_SIGNAL_DISPATCHED",
-                });
+                // beta2 C2：只有匹配当前活动 run 才翻转取消信号；
+                // 旧 run / 未知 run / 重复取消不会误伤新一轮。
+                let matched = active_run_id.lock().ok().and_then(|g| g.clone()).as_deref()
+                    == Some(run_id.as_str());
+                let status: &'static str = if !matched {
+                    "CANCEL_RUN_ID_MISMATCH"
+                } else if cancel_flag.load(Ordering::SeqCst) {
+                    "CANCEL_ALREADY_REQUESTED"
+                } else {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    let _ = cancel_tx.send_replace(true);
+                    "CANCEL_SIGNAL_DISPATCHED"
+                };
+                send(WorkerMessage::CancelAck { run_id, status });
             }
             GuiCommand::RunCheck { mut options } => {
                 cancel_flag.store(false, Ordering::SeqCst);
@@ -399,6 +423,10 @@ async fn worker_loop(
                     let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
                     options.run_id = Some(format!("run-gui-{nanos}-{n}"));
                 }
+                // beta2 C2：登记活动 run；只有它的取消请求会被接受。
+                if let Ok(mut guard) = active_run_id.lock() {
+                    *guard = options.run_id.clone();
+                }
                 let transport: Option<Arc<dyn Transport>> = if options.fixture.is_some() {
                     None
                 } else {
@@ -408,6 +436,9 @@ async fn worker_loop(
                         Ok(p) => p,
                         Err(err) => {
                             send(WorkerMessage::CommandError(err.to_string()));
+                            if let Ok(mut guard) = active_run_id.lock() {
+                                *guard = None;
+                            }
                             continue;
                         }
                     };
@@ -416,6 +447,9 @@ async fn worker_loop(
                             Ok(prep) => prep,
                             Err(err) => {
                                 send(WorkerMessage::CommandError(err.to_string()));
+                                if let Ok(mut guard) = active_run_id.lock() {
+                                    *guard = None;
+                                }
                                 continue;
                             }
                         };
@@ -428,6 +462,9 @@ async fn worker_loop(
                         )) as Arc<dyn Transport>),
                         Err(err) => {
                             send(WorkerMessage::CommandError(err));
+                            if let Ok(mut guard) = active_run_id.lock() {
+                                *guard = None;
+                            }
                             continue;
                         }
                     }
@@ -463,6 +500,9 @@ async fn worker_loop(
                             .collect(),
                     )),
                     Err(err) => send(WorkerMessage::CommandError(err.to_string())),
+                }
+                if let Ok(mut guard) = active_run_id.lock() {
+                    *guard = None;
                 }
             }
             GuiCommand::RequestGuardPreview {

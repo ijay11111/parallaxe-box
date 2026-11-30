@@ -598,12 +598,8 @@ pub async fn run_check_streaming(
     let selected: HashSet<String> = selection.ids.iter().cloned().collect();
     let selected_ids: Vec<String> = selection.ids.clone();
     let mut log = EventLog::with_sink(&run_id, false, now, event_tx);
-    log.run_started(
-        "ONLINE",
-        selection.profile.as_deref(),
-        "parallaxe.assets/v1",
-        &selected_ids,
-    );
+    // beta2 C3：RunStarted 推迟到准入与预算门槛都通过之后。
+    // 未受理的配置错误（超预算等）不再留下「运行中却无终态」的事件流。
 
     let mut admitted_ids = Vec::new();
     let mut skipped: Vec<(String, String)> = Vec::new();
@@ -676,6 +672,13 @@ pub async fn run_check_streaming(
             reasons.insert(id.clone(), reason::UNSUPPORTED_CAPABILITY.to_string());
         }
     }
+    // beta2 C3：到这一步运行已被受理（准入与预算均通过），才发 RunStarted。
+    log.run_started(
+        "ONLINE",
+        selection.profile.as_deref(),
+        "parallaxe.assets/v1",
+        &selected_ids,
+    );
     log.preflight_ready(&admitted_ids, &skipped, budget_json(&budget), &path);
 
     let mut report = Report::new(
