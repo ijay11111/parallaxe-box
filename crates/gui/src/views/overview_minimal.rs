@@ -253,11 +253,21 @@ pub fn render(
                             );
                         });
                     }
+                    // 用户反馈：服务矩阵入口是细弱链接，存在感太差。改为显著主按钮 + 异常数徽章。
                     ui.add_space(SPACE_3);
-                    if ui
-                        .link(translate(locale, "gui.minimal.link.services", &[]))
-                        .clicked()
-                    {
+                    let attention = run
+                        .map(|r| r.state_counts().definite_anomalies())
+                        .unwrap_or(0);
+                    let label = if attention > 0 {
+                        translate(
+                            locale,
+                            "gui.minimal.open_services_with_alerts",
+                            &[&attention.to_string()],
+                        )
+                    } else {
+                        translate(locale, "gui.minimal.open_services", &[])
+                    };
+                    if btn_tonal(ui, p, &label, true).clicked() {
                         actions.push(UiAction::SwitchTab(ActiveTab::Services));
                     }
                 }
@@ -355,18 +365,31 @@ pub fn render(
             }
             draw(ui, i, actions);
         }
-        // 唯一主 CTA「开始检测」位于上方检测控制卡内；三卡下方仅保留次级跳转入口（>= 44px 触控高度）。
+        // 服务矩阵入口：窄屏保留 >=44px 触控高度，并带异常数徽章提升存在感。
         ui.add_space(SPACE_4);
         let cta_w = ui.available_width();
+        let attention = run
+            .map(|r| r.state_counts().definite_anomalies())
+            .unwrap_or(0);
+        let label = if attention > 0 {
+            translate(
+                locale,
+                "gui.minimal.open_services_with_alerts",
+                &[&attention.to_string()],
+            )
+        } else {
+            translate(locale, "gui.minimal.open_services", &[])
+        };
         let detail = ui.add_sized(
             [cta_w, 44.0],
             egui::Button::new(
-                RichText::new(translate(locale, "gui.minimal.link.services", &[]))
+                RichText::new(label)
                     .size(FONT_BODY)
+                    .strong()
                     .color(p.text_primary),
             )
-            .fill(p.card)
-            .stroke(Stroke::new(1.0_f32, p.border))
+            .fill(p.accent_soft)
+            .stroke(Stroke::new(1.0_f32, p.accent))
             .rounding(Rounding::same(RADIUS_MD)),
         );
         if detail.clicked() {
