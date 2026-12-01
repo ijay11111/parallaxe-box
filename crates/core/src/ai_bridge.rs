@@ -765,59 +765,7 @@ fn invalid_input(message: String) -> io::Error {
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value)?;
-    write_atomic(path, &bytes)
-}
-
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let stamp = format!(
-        "{}-{}-{}",
-        std::process::id(),
-        OffsetDateTime::now_utc().unix_timestamp_nanos(),
-        seq
-    );
-    let tmp = path.with_extension(format!("tmp-{stamp}"));
-    {
-        use std::io::Write;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-    }
-    if let Err(err) = restrict_permissions(&tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    // beta2 E5：优先原子替换；Windows 覆盖既有目标时先备份旧文件再替换，失败回滚旧文件，
-    // 避免“先删目标再重命名”留出读取空窗或损坏原有回执。
-    match fs::rename(&tmp, path) {
-        Ok(()) => Ok(()),
-        Err(_) if path.exists() => {
-            let backup = path.with_extension(format!("bak-{stamp}"));
-            if let Err(bak_err) = fs::rename(path, &backup) {
-                let _ = fs::remove_file(&tmp);
-                return Err(bak_err);
-            }
-            match fs::rename(&tmp, path) {
-                Ok(()) => {
-                    let _ = fs::remove_file(&backup);
-                    Ok(())
-                }
-                Err(rename_err) => {
-                    let _ = fs::rename(&backup, path);
-                    let _ = fs::remove_file(&tmp);
-                    Err(rename_err)
-                }
-            }
-        }
-        Err(err) => {
-            let _ = fs::remove_file(&tmp);
-            Err(err)
-        }
-    }
+    crate::atomic_file::replace(path, &bytes)
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {

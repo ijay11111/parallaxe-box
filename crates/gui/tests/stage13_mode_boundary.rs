@@ -156,6 +156,17 @@ fn source_truth_table_mode_gate_and_ai_switch_four_cells() {
         .try_ai_autonomous_check("stage13-invalid-profile")
         .is_ok());
 
+    assert_eq!(
+        app.try_ai_autonomous_check("stage13-invalid-profile"),
+        Err("RUN_BUSY")
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.has_pending_run_for_test() && std::time::Instant::now() < deadline {
+        texts(&mut app, &ctx, 1280.0, 900.0);
+        std::thread::yield_now();
+    }
+    assert!(!app.has_pending_run_for_test());
+
     // 源码 A 开 + B 关：内置可发包，但 AI 自主被拒绝，需 F3。
     app.set_ai_autonomous_enabled(false);
     app.confirm_distribution_mode_for_test();

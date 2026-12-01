@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import re
 import sys
 import tarfile
 import zipfile
-from pathlib import Path
+from html.parser import HTMLParser
+from pathlib import Path, PureWindowsPath
+from urllib.parse import unquote, urlsplit
 
 MARKERS = {
     "source": b"parallaxe.source-build/v1",
@@ -52,55 +55,91 @@ def tar_binary_members(path: Path) -> list[tuple[str, bytes]]:
     return members
 
 
+class TrunkEntry(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.assets: list[tuple[str, str]] = []
+        self.module = False
+        self.imports: list[str] = []
+        self.wasm_urls: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "link" and values.get("href"):
+            self.assets.append((values["href"], values.get("integrity", "")))
+        if tag == "script":
+            self.module = values.get("type") == "module"
+            if values.get("src"):
+                self.assets.append((values["src"], values.get("integrity", "")))
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.module = False
+
+    def handle_data(self, data):
+        if self.module:
+            for url in re.findall(r"\bfrom\s+['\"]([^'\"]+)['\"]", data):
+                self.imports.append(url)
+                self.assets.append((url, ""))
+            self.wasm_urls.extend(re.findall(r"\bmodule_or_path\s*:\s*['\"]([^'\"]+)['\"]", data))
+
+
+def validate_web(archive: zipfile.ZipFile, expected: bytes) -> list[str]:
+    names = archive.namelist()
+    if names.count("index.html") != 1 or len(names) != len(set(names)):
+        return ["Web 包需要唯一 index.html，且不能包含重名成员"]
+    entry = TrunkEntry()
+    entry.feed(archive.read("index.html").decode("utf-8"))
+    entry.close()
+    wasm = [name for name in names if name.endswith(".wasm")]
+    if len(wasm) != 1 or len(entry.wasm_urls) != 1:
+        return ["Web 包和启动脚本均需包含唯一 WASM"]
+    errors = []
+    if not entry.imports:
+        errors.append("Web 入口缺少 Trunk 启动模块导入")
+    for url, integrity in entry.assets + [(entry.wasm_urls[0], "")]:
+        parts = urlsplit(url)
+        path = unquote(parts.path).removeprefix("./")
+        if (parts.scheme or parts.netloc or parts.path.startswith("/") or ".." in path.split("/")
+                or "\\" in path or path not in names or path.endswith("/")):
+            errors.append(f"Web 子目录下无法从包内加载：{url}")
+            continue
+        if integrity:
+            # Trunk emits one SRI SHA-384 per local asset.
+            data = archive.read(path)
+            valid_hashes = {
+                f"{algo}-{base64.b64encode(hashlib.new(algo, data).digest()).decode()}"
+                for algo in ("sha256", "sha384", "sha512")
+                if any(item.startswith(algo + "-") for item in integrity.split())
+            }
+            if valid_hashes.isdisjoint(integrity.split()):
+                errors.append(f"Web 资源完整性校验失败：{path}")
+    if unquote(urlsplit(entry.wasm_urls[0]).path).removeprefix("./") != wasm[0] or expected not in archive.read(wasm[0]):
+        errors.append("Web 启动脚本加载的 WASM 与期望构建不符")
+    return errors
+
+
 def validate_artifact(path: Path, expected: bytes) -> list[str]:
-    errors: list[str] = []
-    if path.suffix == ".zip":
+    if path.name.endswith("-web.zip"):
+        with zipfile.ZipFile(path) as archive:
+            return validate_web(archive, expected)
+    if path.suffix in {".apk", ".zip"}:
         members = zip_binary_members(path)
-        if path.name.endswith("-web.zip"):
-            # beta2 F3：入口引用的 WASM 必须唯一，且带本次期望的编译期标记。
-            # 不能只检查「任一 wasm 含标记」——源码模式与发行模式混装时旧校验会误放行。
-            with zipfile.ZipFile(path) as archive:
-                names = archive.namelist()
-                if "index.html" not in names:
-                    errors.append("Web 包缺少 index.html")
-                    return errors
-                html = archive.read("index.html").decode("utf-8", errors="replace")
-                referenced = sorted(set(re.findall(r"[\w.-]+_bg\.wasm", html)))
-                wasm_members = sorted(n for n in names if n.endswith(".wasm"))
-                if not referenced:
-                    errors.append("Web 入口没有引用任何 .wasm")
-                if len(referenced) != 1:
-                    errors.append(f"Web 入口引用了多个 WASM：{referenced}")
-                if len(wasm_members) != 1:
-                    errors.append(f"Web 包含多个 WASM（应只含入口可达的那一个）：{wasm_members}")
-                if referenced and referenced[0] not in wasm_members:
-                    errors.append(f"Web 入口引用的 WASM 不在包内：{referenced[0]}")
-                for name in referenced:
-                    if name in wasm_members and expected not in archive.read(name):
-                        errors.append(f"Web 入口 WASM 缺少标记：{expected.decode('ascii')}")
-        elif "-android-" in path.name:
+        if path.suffix == ".apk" or "-android-" in path.name:
             if not any(name == "classes.dex" for name, _ in members):
-                errors.append("APK 缺少 classes.dex")
-            if not any(name.endswith("libparallaxe_gui.so") for name, _ in members):
-                errors.append("APK 缺少 libparallaxe_gui.so")
-        elif not any(name.endswith("parallaxe.exe") for name, _ in members):
-            errors.append("Windows 包缺少 parallaxe.exe")
+                return ["APK 缺少 classes.dex"]
+            members = [(n, data) for n, data in members if n.split("/")[-1] == "libparallaxe_gui.so"]
+        else:
+            members = [(n, data) for n, data in members if n.split("/")[-1] == "parallaxe.exe"]
     elif path.name.endswith((".tar.gz", ".tgz")):
         members = tar_binary_members(path)
-        if not members:
-            errors.append("Linux 包缺少可执行文件")
     elif path.suffix == ".exe":
-        if expected not in path.read_bytes():
-            errors.append(f"可执行文件缺少标记 {expected.decode('ascii')}")
-        return errors
+        members = [(path.name, path.read_bytes())]
     else:
-        return errors
-
+        return [f"不支持的归档：{path.name}"]
     if not members:
-        errors.append("没有可校验的二进制成员")
-    elif not any(expected in data for _, data in members):
-        errors.append(f"二进制成员缺少标记 {expected.decode('ascii')}")
-    return errors
+        return ["缺少预期的应用二进制成员"]
+    return [f"{name} 缺少标记 {expected.decode('ascii')}" for name, data in members if expected not in data]
 
 
 def parse_sums(path: Path) -> dict[str, str]:
@@ -111,7 +150,13 @@ def parse_sums(path: Path) -> dict[str, str]:
         match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", line.strip())
         if not match:
             raise ValueError(f"SHA256SUMS 行格式错误：{line!r}")
-        entries[match.group(2)] = match.group(1).lower()
+        name = match.group(2)
+        if (name in entries or name == "SHA256SUMS.txt" or name in {".", ".."}
+                or PureWindowsPath(name).name != name or "/" in name or "\\" in name):
+            raise ValueError(f"SHA256SUMS 存在重复或非法的文件名：{name}")
+        entries[name] = match.group(1).lower()
+    if not entries:
+        raise ValueError("SHA256SUMS 为空")
     return entries
 
 
@@ -140,12 +185,16 @@ def main() -> int:
     for artifact in artifacts:
         try:
             artifact_errors = validate_artifact(artifact, MARKERS[args.expect])
-        except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+        except (OSError, ValueError, zipfile.BadZipFile, tarfile.TarError) as exc:
             artifact_errors = [f"归档读取失败：{exc}"]
         errors.extend(f"{artifact.name}: {error}" for error in artifact_errors)
         print(f"{'FAIL' if artifact_errors else 'PASS'} {artifact.name}")
 
     sums_path = release_dir / "SHA256SUMS.txt"
+    if errors and args.write_sha256:
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
     if args.write_sha256:
         files = sorted(path for path in release_dir.iterdir() if path.is_file() and path != sums_path)
         sums_path.write_text(

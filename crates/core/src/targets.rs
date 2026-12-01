@@ -980,7 +980,7 @@ pub struct Selection {
 }
 
 /// 运行预算（不得超过硬限）。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub struct Budget {
     pub run_timeout_ms: u64,
     pub request_timeout_ms: u64,
@@ -3098,53 +3098,9 @@ impl Registry {
         let text = serde_json::to_string_pretty(&file)
             .map_err(|e| ConfigError::Parse(format!("序列化默认规则包授权失败：{e}")))?;
         let path = state_dir.join("default-bundle-consent.json");
-        // beta2 E1：独占临时文件 + sync + 备份安全原子替换，避免中断写坏既有长期授权文件。
-        static CONSENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let stamp = format!(
-            "{}-{}-{}",
-            std::process::id(),
-            time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
-            CONSENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        );
-        let tmp = state_dir.join(format!("default-bundle-consent.tmp-{stamp}"));
-        {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp)
-                .map_err(|e| ConfigError::Io(format!("创建默认规则包授权临时文件失败：{e}")))?;
-            if let Err(e) = f.write_all(text.as_bytes()).and_then(|_| f.sync_all()) {
-                drop(f);
-                let _ = std::fs::remove_file(&tmp);
-                return Err(ConfigError::Io(format!("写入默认规则包授权失败：{e}")));
-            }
-        }
-        match std::fs::rename(&tmp, &path) {
-            Ok(()) => Ok(path),
-            Err(_) if path.exists() => {
-                let bak = state_dir.join(format!("default-bundle-consent.bak-{stamp}"));
-                if let Err(e) = std::fs::rename(&path, &bak) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(ConfigError::Io(format!("备份既有默认规则包授权失败：{e}")));
-                }
-                match std::fs::rename(&tmp, &path) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&bak);
-                        Ok(path)
-                    }
-                    Err(e) => {
-                        let _ = std::fs::rename(&bak, &path);
-                        let _ = std::fs::remove_file(&tmp);
-                        Err(ConfigError::Io(format!("原子替换默认规则包授权失败：{e}")))
-                    }
-                }
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(ConfigError::Io(format!("提交默认规则包授权失败：{e}")))
-            }
-        }
+        crate::atomic_file::replace(&path, text.as_bytes())
+            .map_err(|e| ConfigError::Io(format!("提交默认规则包授权失败：{e}")))?;
+        Ok(path)
     }
 
     /// 启动时从用户状态目录恢复默认规则包授权：

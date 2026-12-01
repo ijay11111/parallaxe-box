@@ -78,15 +78,15 @@ fn tint_color(tint: Tint, p: Palette) -> Color32 {
     match tint {
         Tint::Blue => p.accent,
         Tint::Orange => p.warning_fg,
-        Tint::Purple => Color32::from_rgb(124, 96, 214),
-        Tint::Cyan => Color32::from_rgb(18, 138, 158),
+        Tint::Purple => p.nav_purple,
+        Tint::Cyan => p.nav_cyan,
         Tint::Green => p.ok_fg,
         Tint::Slate => p.text_secondary,
     }
 }
 
 fn tint_bg(color: Color32) -> Color32 {
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32)
+    color.gamma_multiply(32.0 / 255.0)
 }
 
 fn nav_items() -> &'static [NavItem] {

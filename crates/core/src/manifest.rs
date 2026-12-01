@@ -33,8 +33,13 @@ pub struct RunManifest {
     /// 网络准备精确目标清单 `(host, url)`（从获准目标解析，供 PAC 按精确 URL 求值）。
     #[serde(default)]
     pub prepared_urls: Vec<(String, String)>,
+    /// 与获准目标顺序一致的规则摘要，用于确认时重新核对。
+    #[serde(default)]
+    pub rule_digests: Vec<String>,
     /// 获准数是否超过安全预算、是否需要显式确认。
     pub admission_count: usize,
+    #[serde(default)]
+    pub budget: crate::targets::Budget,
     pub budget_confirmed: bool,
     /// 一次性许可快照摘要（不消费）。
     pub session_grant_id: Option<String>,
@@ -67,6 +72,8 @@ pub fn preflight(
         options.full,
     )?;
 
+    let budget = crate::runtime::effective_budget(selection.budget, options)?;
+    Registry::build_expectation(options.expect.as_deref())?;
     let (path, _) = crate::runtime::path_for(options)?;
     let interface_unsupported = path.bind_status == crate::contracts::BindStatus::Unsupported;
     let grant_snapshot = registry.active_session_grant_for_run(options.run_id.as_deref(), now);
@@ -125,11 +132,15 @@ pub fn preflight(
     }
 
     // 主机只从获准目标收集，去重排序保证稳定输出；同时保留精确 (host, url) 清单供 PAC 求值。
+    let mut rule_digests = Vec::with_capacity(admitted_ids.len());
     let mut hosts: BTreeSet<String> = BTreeSet::new();
     let mut prepared_urls: Vec<(String, String)> = Vec::new();
     let mut seen_urls: BTreeSet<String> = BTreeSet::new();
     for id in &admitted_ids {
         if let Some(target) = registry.get(id) {
+            rule_digests.push(crate::targets::compute_rules_digest(
+                &registry.rules_for(target),
+            ));
             let host = target.host().to_ascii_lowercase();
             hosts.insert(host.clone());
             if seen_urls.insert(target.raw.url.clone()) {
@@ -154,7 +165,9 @@ pub fn preflight(
             skipped,
             prepared_hosts,
             prepared_urls,
+            rule_digests,
             admission_count,
+            budget,
             budget_confirmed: options.confirm_budget,
             session_grant_id: grant_id,
         },

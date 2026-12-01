@@ -56,6 +56,8 @@ TLS 底层固定使用 `rustls`（`reqwest` 已禁用默认特性，不依赖系
 - **完整 GUI 版（默认 `gui` 特性）**：`eframe` / `glutin` / `winit` 在 Linux 桌面运行时需要访问 X11 / Wayland 显示服务与 OpenGL/EGL（`libGL` / `libEGL` / `libxkbcommon` 等系统共享库），纯 `musl` 全静态往往无法动态加载 GPU 驱动。因此在 Linux 桌面分发完整 GUI 二进制时，建议构建 `*-unknown-linux-gnu` 动态链接目标，或明确将 `*-unknown-linux-musl` 定位为**纯无头单文件发行产物**。
 - **CI 诚实原则**：若某构建环境缺少特定交叉编译链接器或 SDK，应在工作流中明确声明并标注跳过原因，绝不谎报交叉编译已通过。
 
+核心和无头 CLI 的最低 Rust 版本为 1.88。CI 使用 1.88.0 和仓库的 `Cargo.lock` 构建这两项，并运行核心库单元测试。
+
 ### 常用构建命令参考
 
 ```bash

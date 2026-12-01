@@ -32,9 +32,6 @@ pub struct PreflightModalState {
     pub manifest: RunManifest,
     pub requires_budget_confirm: bool,
     pub budget_confirmed_checkbox: bool,
-    pub effective_interval_ms: u64,
-    pub effective_batch_size: u32,
-    pub effective_concurrency: u32,
 }
 
 fn plain_skip_reason(code: &str, locale: Locale) -> String {
@@ -355,9 +352,9 @@ pub fn render(
                                     ui.set_width(ui.available_width());
                                     let safe_s = SAFE_NEW_CONNECTION_BUDGET.to_string();
                                     let adm_s = admitted_n.to_string();
-                                    let int_s = state.effective_interval_ms.to_string();
-                                    let batch_s = state.effective_batch_size.to_string();
-                                    let conc_s = state.effective_concurrency.to_string();
+                                    let int_s = state.manifest.budget.min_interval_ms.to_string();
+                                    let batch_s = state.manifest.budget.batch_size.to_string();
+                                    let conc_s = state.manifest.budget.max_concurrency.to_string();
                                     ui.label(
                                         RichText::new(translate(
                                             locale,

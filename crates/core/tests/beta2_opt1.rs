@@ -226,3 +226,13 @@ fn a5_budget_gate_blocks_over_30_without_confirmation() {
     let pf = preflight_gate(&reg, &confirmed).expect("confirmed should pass gate");
     assert!(pf.manifest.admission_count > 30);
 }
+
+#[test]
+fn invalid_budget_is_rejected_before_network_preparation() {
+    let registry = load_registry();
+    let options = CheckOptions {
+        max_concurrency: Some(0),
+        ..Default::default()
+    };
+    assert!(preflight_gate(&registry, &options).is_err());
+}

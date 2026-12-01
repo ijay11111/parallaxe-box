@@ -18,6 +18,7 @@ import argparse
 import json
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,12 +86,12 @@ def card_mask(path: Path, rgb: tuple[int, int, int], tol: int = 6):
     return (np.abs(image - np.array(rgb, dtype=np.int16)).max(axis=2) <= tol)
 
 
-def structure_audit(palette: dict) -> list[dict]:
+def structure_audit(palette: dict, shots: Path) -> list[dict]:
     from PIL import Image
     import numpy as np
 
-    dark_path = SHOTS / "stage5-minimal-dark.png"
-    light_path = SHOTS / "stage5-minimal-light.png"
+    dark_path = shots / "stage5-minimal-dark.png"
+    light_path = shots / "stage5-minimal-light.png"
     results: list[dict] = []
     if not dark_path.exists() or not light_path.exists():
         return [
@@ -112,6 +113,9 @@ def structure_audit(palette: dict) -> list[dict]:
         }
     )
 
+    if dark_size != light_size:
+        return results
+
     dark_rgb = palette["Dark"]["card"]
     light_rgb = palette["Light"]["card"]
     # 浅色卡片是纯白，与页面其他白色元素易混；用卡片填充色做掩码仍可定位三卡。
@@ -128,25 +132,21 @@ def structure_audit(palette: dict) -> list[dict]:
         }
     )
 
-    # 三卡列宽与间距（取内容区，避开顶栏）
-    top, bottom = 170, min(dark_size[1], 820)
-    cols = dm[top:bottom].sum(axis=0)
-    on = cols > 20
-    runs: list[tuple[int, int]] = []
-    start = None
-    for i, v in enumerate(on):
-        if v and start is None:
-            start = i
-        elif not v and start is not None:
-            if i - start > 20:
-                runs.append((start, i - 1))
-            start = None
-    widths = [b - a + 1 for a, b in runs]
-    gaps = [runs[i + 1][0] - runs[i][1] - 1 for i in range(len(runs) - 1)]
+    # A full-width toolbar sits above the cards. Find the most frequent three
+    # broad spans on individual scanlines instead of merging both sections.
+    patterns = Counter()
+    for row in dm:
+        edges = np.flatnonzero(np.diff(np.r_[False, row, False])).reshape(-1, 2)
+        spans = tuple((int(a), int(b)) for a, b in edges if b - a > dark_size[0] * .12)
+        if len(spans) == 3:
+            patterns[spans] += 1
+    runs = patterns.most_common(1)[0][0] if patterns else ()
+    widths = [b - a for a, b in runs]
+    gaps = [right[0] - left[1] for left, right in zip(runs, runs[1:])]
     results.append(
         {
             "name": "三卡等宽",
-            "ok": len(set(widths)) == 1 if widths else False,
+            "ok": len(widths) == 3 and max(widths) - min(widths) <= 1,
             "detail": f"宽度 {widths} px（物理像素）",
         }
     )
@@ -218,6 +218,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser(description="Parallaxe box 界面优化检验")
     ap.add_argument("--out", default=str(DEFAULT_OUT))
+    ap.add_argument("--screenshots", type=Path, default=SHOTS, help="实拍明暗截图目录")
     ap.add_argument("--strict", action="store_true", help="任一硬指标失败时返回 1")
     args = ap.parse_args()
 
@@ -265,7 +266,7 @@ def main() -> int:
                 }
             )
 
-    structure = structure_audit(palette)
+    structure = structure_audit(palette, args.screenshots)
     sources = source_audit()
     hard_fail = failures + sum(1 for r in structure if not r.get("ok") and not r.get("skipped"))
 

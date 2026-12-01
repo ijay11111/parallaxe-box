@@ -757,12 +757,15 @@ async fn e1_e2_e3_e5_persistence_resilience() {
     std::fs::write(&settings_path, &big).expect("seed large log");
     assert!(big.len() >= settings::COMPACT_THRESHOLD_BYTES);
 
+    let existing_backup = settings_path.with_extension("jsonl.bak");
+    std::fs::write(&existing_backup, b"user backup").unwrap();
     let after = settings::update(&settings_path, |s| {
         s.theme = "dark".to_string();
         Ok(())
     })
     .expect("compacting update must succeed");
     assert_eq!(after.theme, "dark");
+    assert_eq!(std::fs::read(existing_backup).unwrap(), b"user backup");
     let compacted_len = std::fs::metadata(&settings_path).expect("meta").len() as usize;
     assert!(
         compacted_len < 16 * 1024,

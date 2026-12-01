@@ -78,6 +78,20 @@ pub const COMPACT_THRESHOLD_BYTES: usize = 1024 * 1024;
 /// 设置日志硬上限（8 MiB）。
 pub const MAX_SETTINGS_LOG_BYTES: usize = 8 * 1024 * 1024;
 
+// Keep writer serialization stable when compaction replaces the data file.
+#[cfg(not(target_arch = "wasm32"))]
+fn lock_writer(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(name)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
 // Complete records survive interrupted writes. The lock covers read-modify-write.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn update<F>(path: &std::path::Path, change: F) -> Result<Settings, String>
@@ -86,6 +100,7 @@ where
 {
     use fs2::FileExt;
     use std::io::{Read, Seek, SeekFrom, Write};
+    let _writer = lock_writer(path).map_err(|e| e.to_string())?;
     let existed = path.exists();
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -119,21 +134,7 @@ where
         }
         // beta2 E2：在触及 8 MiB 上限前自动压缩为单条最新完整快照，防止长期交互拖动写满日志。
         if bytes.len() + record.len() >= COMPACT_THRESHOLD_BYTES {
-            let bak = path.with_extension("jsonl.bak");
-            if let Ok(mut bf) = std::fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&bak)
-            {
-                let _ = bf.write_all(&record).and_then(|_| bf.sync_all());
-            }
-            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-            file.write_all(&record)
-                .and_then(|_| file.set_len(record.len() as u64))
-                .and_then(|_| file.sync_all())
-                .map_err(|e| e.to_string())?;
-            let _ = std::fs::remove_file(&bak);
+            crate::atomic_file::replace(path, &record).map_err(|e| e.to_string())?;
         } else {
             file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
             file.write_all(&record)
@@ -156,6 +157,10 @@ where
 pub fn repair(path: &std::path::Path) -> Result<Settings, String> {
     use fs2::FileExt;
     use std::io::Read;
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(Settings::default());
+    }
+    let _writer = lock_writer(path).map_err(|e| e.to_string())?;
     let mut file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)

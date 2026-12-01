@@ -202,3 +202,28 @@ fn reprobe_visible_tristate_and_hidden_filter_preservation() {
     state.prune_reprobe_selection(|id| id != "user.deleted.target");
     assert_eq!(state.reprobe_targets(), vec!["google.books"]);
 }
+
+#[test]
+fn edition_only_result_shows_edition_instead_of_blank_region() {
+    // 真实网络实测：google.news 302 → edition.gl=US，判定 EDITION_ONLY_NO_EGRESS。
+    // 界面必须把已观察到的版次展示出来（对照优化1原型「仅观察到版次 CN」），
+    // 不能让用户误以为完全没有结果；但绝不能把版次冒充地区。
+    let json = include_str!("fixtures/edition_only_record.json");
+    let record: parallaxe_core::contracts::ResultRecord =
+        serde_json::from_str(json).expect("edition record fixture");
+
+    assert_eq!(
+        record.reason.as_deref(),
+        Some(parallaxe_core::contracts::reason::EDITION_ONLY)
+    );
+    assert_eq!(
+        parallaxe_gui::views::service_matrix::edition_observance(&record).as_deref(),
+        Some("US")
+    );
+    assert!(record.service_observed.observed_country.is_none());
+
+    let zh =
+        parallaxe_gui::views::service_matrix::summary(&record, parallaxe_core::i18n::Locale::ZhCn);
+    assert!(zh.contains("US"), "摘要应展示版次：{zh}");
+    assert!(zh.contains("未观测"), "摘要须明确地区未观测：{zh}");
+}

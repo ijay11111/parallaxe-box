@@ -34,6 +34,16 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  msrv:
+    name: 最低 Rust 版本（核心与无头 CLI）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo fetch --locked
+      - run: cargo build --offline --locked -p parallaxe-core -p parallaxe-cli --no-default-features
+      - run: cargo test --offline --locked -p parallaxe-core --lib
+
   gates:
     name: 门禁（fmt / clippy / test / 无头 / 发行烟雾）
     runs-on: ubuntu-latest
@@ -70,6 +80,9 @@ jobs:
           assert isinstance(doc, dict) and "jobs" in doc, "ci.yml 结构异常"
           print("ci.yml 语法通过，jobs =", ", ".join(doc["jobs"]))
           PY
+
+      - name: 发行归档与资产清单回归
+        run: python3 -m unittest discover -s tools -p "test_verify_release.py"
 
       - name: 格式检查
         run: cargo fmt --all -- --check
@@ -136,7 +149,7 @@ jobs:
   wasm:
     name: Web/WASM 构建检查（core + 离线 GUI）
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: 检出源码
         uses: actions/checkout@v4
@@ -162,6 +175,25 @@ jobs:
 
       - name: GUI 离线解释入口（发行包标记）
         run: cargo check -p parallaxe-gui --target wasm32-unknown-unknown --offline --locked --features distribution-release
+
+      - name: 安装 Web 打包与无头浏览器测试工具
+        run: |
+          cargo install --locked trunk --version 0.22.2
+          BINDGEN=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("Cargo.lock", "rb"))["package"] if p["name"] == "wasm-bindgen"))')
+          cargo install --locked wasm-bindgen-cli --version "$BINDGEN"
+          python3 -m venv "$RUNNER_TEMP/web-smoke"
+          "$RUNNER_TEMP/web-smoke/bin/pip" install 'websockets>=14,<17'
+
+      - name: 从 Web ZIP 在根路径及子目录启动并读取构建标记
+        run: |
+          WORK=$(mktemp -d)
+          mkdir "$WORK/zip"
+          (cd crates/gui && trunk build --offline --locked --features distribution-release --dist "$WORK/site")
+          (cd "$WORK/site" && zip -qr "$WORK/zip/parallaxe-web.zip" . -x '.trunk-lock')
+          python3 tools/verify_release.py --release-dir "$WORK/zip" --write-sha256
+          python3 tools/verify_release_assets.py --release-dir "$WORK/zip"
+          "$RUNNER_TEMP/web-smoke/bin/python" tests/release-smoke/web_archive_smoke.py \
+            "$WORK/zip/parallaxe-web.zip" --browser "$(command -v google-chrome)"
 
   android-check:
     name: Android 入口构建检查（arm64，不出 APK）

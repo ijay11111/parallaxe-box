@@ -403,6 +403,14 @@ impl ParallaxeGuiApp {
 
     /// 把设置页的“最大检测时长 + 网络与代理”带入本次 CheckOptions。
     fn apply_network_settings(&self, options: &mut CheckOptions) {
+        if self.registry.distribution_mode() {
+            options.inter_target_interval_ms = Some(
+                options
+                    .inter_target_interval_ms
+                    .unwrap_or(0)
+                    .max(ai_debug_panel::AI_MIN_INTERVAL_MS),
+            );
+        }
         options.timeout_ms = Some(self.max_duration_ms);
         options.proxy_mode = self.proxy_mode;
         match self.proxy_mode {
@@ -666,6 +674,7 @@ impl ParallaxeGuiApp {
         }
         // 单活动运行：已有运行或已有待确认弹窗时，新请求排队并在 TTL 后自然过期。
         if self.pending
+            || self.preflight_modal.is_some()
             || self.bridge_pending.is_some()
             || self.ai_debug.pending_f3_request.is_some()
         {
@@ -719,6 +728,10 @@ impl ParallaxeGuiApp {
         request: &parallaxe_core::ai_bridge::BridgeRequest,
         autonomous: bool,
     ) -> Result<String, String> {
+        if self.pending || self.preflight_modal.is_some() {
+            return Err("已有检测或预检等待处理。".into());
+        }
+        let run_id = self.bus.next_run_id("run-ai-bridge");
         if !request.scope.targets.is_empty() {
             let imported: Vec<String> = self
                 .registry
@@ -744,10 +757,15 @@ impl ParallaxeGuiApp {
             // GUI 是唯一发包者：路径 A 的用户点按、路径 B 的会话级自主开关都构成显式同意。
             // 源码模式只接受用户导入目标；发行包模式额外接受精确选择的内置目标。
             self.registry
-                .authorize_session_once(&request.scope.targets, true)
+                .authorize_session_once_for_run(
+                    &request.scope.targets,
+                    true,
+                    Some(run_id.clone()),
+                    parallaxe_core::ai_bridge::REQUEST_TTL_SECONDS,
+                    None,
+                )
                 .map_err(|err| format!("无法注入一次性会话许可：{err}"))?;
         }
-        let run_id = self.bus.next_run_id("run-ai-bridge");
         let mut options = CheckOptions {
             profile: request.scope.profile.clone(),
             targets: request.scope.targets.clone(),
@@ -763,12 +781,14 @@ impl ParallaxeGuiApp {
             options
                 .min_interval_ms
                 .unwrap_or(request.min_interval_ms)
+                .max(request.min_interval_ms)
                 .max(parallaxe_core::ai_bridge::MIN_INTERVAL_MS),
         );
         options.batch_size = Some(
             options
                 .batch_size
                 .unwrap_or(request.batch_size)
+                .min(request.batch_size)
                 .clamp(1, parallaxe_core::ai_bridge::MAX_BATCH_SIZE),
         );
         self.start(GuiCommand::RunCheck { options });
@@ -837,6 +857,9 @@ impl ParallaxeGuiApp {
         if !self.ai_debug.autonomous_enabled {
             return Err("AUTONOMOUS_DISABLED");
         }
+        if self.pending || self.preflight_modal.is_some() {
+            return Err("RUN_BUSY");
+        }
         let run_id = self.bus.next_run_id("run-ai-auto");
         let mut options = CheckOptions {
             profile: (profile_id != "full").then(|| profile_id.to_string()),
@@ -862,9 +885,12 @@ impl ParallaxeGuiApp {
                 .unwrap_or(5)
                 .clamp(1, ai_debug_panel::AI_MAX_BATCH_SIZE),
         );
+        self.start(GuiCommand::RunCheck { options });
+        if !self.pending {
+            return Err("WORKER_UNAVAILABLE");
+        }
         self.pending_autonomous_run_id = Some(run_id.clone());
         self.ai_debug.autonomous_runs = self.ai_debug.autonomous_runs.saturating_add(1);
-        self.start(GuiCommand::RunCheck { options });
         Ok(run_id)
     }
 
@@ -1265,11 +1291,6 @@ impl ParallaxeGuiApp {
             }
         };
         if force_modal || pf.requires_confirmation {
-            let eff = self.schedule_prefs.effective();
-            let conc = options
-                .max_concurrency
-                .unwrap_or(2)
-                .min(HARD_LIMITS.max_concurrency);
             self.preflight_modal = Some(preflight_modal::PreflightModalState {
                 open: true,
                 scope_title,
@@ -1277,9 +1298,6 @@ impl ParallaxeGuiApp {
                 manifest: pf.manifest,
                 requires_budget_confirm: pf.requires_confirmation,
                 budget_confirmed_checkbox: false,
-                effective_interval_ms: eff.min_interval_ms,
-                effective_batch_size: eff.batch_size,
-                effective_concurrency: conc,
             });
         } else {
             self.start(GuiCommand::RunCheck { options });
@@ -1373,17 +1391,7 @@ impl ParallaxeGuiApp {
         (title, options)
     }
 
-    fn start(&mut self, mut cmd: GuiCommand) {
-        if let GuiCommand::RunCheck { options } = &mut cmd {
-            if self.registry.distribution_mode() {
-                options.inter_target_interval_ms = Some(
-                    options
-                        .inter_target_interval_ms
-                        .unwrap_or(0)
-                        .max(ai_debug_panel::AI_MIN_INTERVAL_MS),
-                );
-            }
-        }
+    fn start(&mut self, cmd: GuiCommand) {
         if !self.pending {
             let run_id_for_cleanup = match &cmd {
                 GuiCommand::RunCheck { options } => options.run_id.clone(),
@@ -1615,12 +1623,21 @@ impl ParallaxeGuiApp {
                 }
                 UiAction::ConfirmPreflightRun => {
                     if let Some(mut modal) = self.preflight_modal.take() {
-                        // 锁定预检快照中的精确选集并标记已确认预算。
-                        modal.options.profile = None;
-                        modal.options.groups.clear();
-                        modal.options.full = false;
-                        modal.options.targets = modal.manifest.selected_ids;
-                        modal.options.confirm_budget = true;
+                        if modal.requires_budget_confirm && !modal.budget_confirmed_checkbox {
+                            self.preflight_modal = Some(modal);
+                            continue;
+                        }
+                        let current = parallaxe_core::manifest::preflight(
+                            &self.registry,
+                            &modal.options,
+                            time::OffsetDateTime::now_utc(),
+                        );
+                        if current.as_ref().map(|pf| &pf.manifest).ok() != Some(&modal.manifest) {
+                            self.start_with_preflight_gate(modal.scope_title, modal.options, true);
+                            continue;
+                        }
+                        // Preserve implicit-default/full-profile admission semantics in the worker.
+                        modal.options.confirm_budget |= modal.budget_confirmed_checkbox;
                         self.start(GuiCommand::RunCheck {
                             options: modal.options,
                         });
@@ -5540,6 +5557,37 @@ mod rework_tests {
                 .map(|r| r.exit_code),
             Some(original_exit)
         );
+    }
+
+    #[test]
+    fn preflight_confirmation_rechecks_admission_and_preserves_profile() {
+        let ctx = egui::Context::default();
+        let mut app = ParallaxeGuiApp::new(Registry::embedded().unwrap(), ctx.clone());
+        app.registry.set_distribution_mode(true);
+        let options = CheckOptions {
+            full: true,
+            ..Default::default()
+        };
+        app.start_with_preflight_gate("full".into(), options, true);
+        assert!(
+            app.preflight_modal
+                .as_ref()
+                .unwrap()
+                .requires_budget_confirm
+        );
+        app.dispatch_actions(&ctx, vec![UiAction::ConfirmPreflightRun]);
+        assert!(!app.pending);
+        app.preflight_modal
+            .as_mut()
+            .unwrap()
+            .budget_confirmed_checkbox = true;
+        app.registry.set_distribution_mode(false);
+        if !app.registry.distribution_mode() {
+            app.dispatch_actions(&ctx, vec![UiAction::ConfirmPreflightRun]);
+            let refreshed = app.preflight_modal.as_ref().unwrap();
+            assert!(refreshed.options.full && refreshed.manifest.admitted_ids.is_empty());
+            assert!(!refreshed.budget_confirmed_checkbox && !app.pending);
+        }
     }
 
     #[test]

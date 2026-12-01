@@ -227,27 +227,16 @@ fn apply_budget_overrides(
     Ok(())
 }
 
-/// 新建连接安全预算：超过即要求显式二次确认（受控全量模式）。
-pub const SAFE_NEW_CONNECTION_BUDGET: usize = 30;
-
-/// 运行前风险预览（零发包）：目标/节点/协议分布、预计连接/会话、并发与耗时。
-pub fn network_plan(
-    registry: &Registry,
+pub(crate) fn effective_budget(
+    mut budget: crate::targets::Budget,
     options: &CheckOptions,
-) -> Result<crate::schedule::NetworkRiskPreview, ConfigError> {
+) -> Result<crate::targets::Budget, ConfigError> {
     if options.node_sweep && options.proxy.is_none() {
         return Err(ConfigError::field(
             "--node-sweep",
             "节点筛选模式需要显式 --proxy：本版本不做自动节点枚举或自动切换",
         ));
     }
-    let selection = registry.select(
-        options.profile.as_deref(),
-        &options.groups,
-        &options.targets,
-        options.full,
-    )?;
-    let mut budget = selection.budget;
     if options.fast {
         budget.run_timeout_ms = budget.run_timeout_ms.min(20_000);
         budget.max_concurrency = budget.max_concurrency.min(4);
@@ -272,9 +261,31 @@ pub fn network_plan(
         }
         budget.max_concurrency = budget.max_concurrency.min(concurrency);
     }
+    budget.per_host = budget
+        .per_host
+        .min(budget.max_concurrency)
+        .min(crate::targets::HARD_LIMITS.per_host);
     apply_budget_overrides(&mut budget, options)?;
+    Ok(budget)
+}
+
+/// 新建连接安全预算：超过即要求显式二次确认（受控全量模式）。
+pub const SAFE_NEW_CONNECTION_BUDGET: usize = 30;
+
+/// 运行前风险预览（零发包）：目标/节点/协议分布、预计连接/会话、并发与耗时。
+pub fn network_plan(
+    registry: &Registry,
+    options: &CheckOptions,
+) -> Result<crate::schedule::NetworkRiskPreview, ConfigError> {
+    let selection = registry.select(
+        options.profile.as_deref(),
+        &options.groups,
+        &options.targets,
+        options.full,
+    )?;
     let now = time::OffsetDateTime::now_utc();
     let preflight = crate::manifest::preflight(registry, options, now)?;
+    let budget = preflight.manifest.budget;
     let planned: Vec<crate::schedule::PlannedTarget> = selection
         .ids
         .iter()
@@ -627,48 +638,13 @@ pub async fn run_check_streaming(
         );
     }
 
-    if options.node_sweep && options.proxy.is_none() {
-        return Err(ConfigError::field(
-            "--node-sweep",
-            "节点筛选模式需要显式 --proxy：本版本不做自动节点枚举或自动切换",
-        ));
-    }
     let selection = registry.select(
         options.profile.as_deref(),
         &options.groups,
         &options.targets,
         options.full,
     )?;
-    let mut budget = selection.budget;
-    if options.fast {
-        budget.run_timeout_ms = budget.run_timeout_ms.min(20_000);
-        budget.max_concurrency = budget.max_concurrency.min(4);
-    }
-    if options.node_sweep {
-        // 节点筛选：低噪声第一阶段的保守上限（每节点一个最小探针）。
-        budget.min_interval_ms = budget.min_interval_ms.max(3_500);
-        budget.batch_size = budget.batch_size.min(3);
-        budget.node_retest = 0;
-    }
-    if let Some(timeout) = options.timeout_ms {
-        if timeout > crate::targets::HARD_LIMITS.max_run_timeout_ms {
-            return Err(ConfigError::field("--timeout", "超出可设范围"));
-        }
-        // timeout = 0 表示用户显式选择“不限时”；非零值覆盖 profile 预算，
-        // 但仍先经 HARD_LIMITS 校验（simple 默认 0 不会被 min(0, N) 吞掉用户设置）。
-        budget.run_timeout_ms = timeout;
-    }
-    if let Some(concurrency) = options.max_concurrency {
-        if concurrency == 0 || concurrency > crate::targets::HARD_LIMITS.max_concurrency {
-            return Err(ConfigError::field("--max-concurrency", "超出可设范围"));
-        }
-        budget.max_concurrency = budget.max_concurrency.min(concurrency);
-    }
-    budget.per_host = budget
-        .per_host
-        .min(budget.max_concurrency)
-        .min(crate::targets::HARD_LIMITS.per_host);
-    apply_budget_overrides(&mut budget, options)?;
+    let budget = effective_budget(selection.budget, options)?;
 
     let (path, path_diagnostic) = path_for(options)?;
     let expectation = Registry::build_expectation(options.expect.as_deref())?;

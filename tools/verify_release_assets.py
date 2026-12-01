@@ -5,50 +5,27 @@
   python3 tools/verify_release_assets.py --release-dir <dir> [--repo owner/repo] [--tag v...]
 
 不给 --repo/--tag 时只做本地核对；给了则通过 `gh api` 读取远端资产名做交叉核对
-（需要本机已登录 gh CLI；无 gh 时跳过远端核对并提示）。
+（需要可访问该 Release 的 gh CLI）。
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
-import re
 import subprocess
 import sys
 from pathlib import Path
 
-
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+from verify_release import parse_sums, sha256
 
 
-def parse_sums(path: Path) -> dict[str, str]:
-    entries: dict[str, str] = {}
-    for line in path.read_text(encoding="ascii").splitlines():
-        if not line.strip():
-            continue
-        match = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(.+)", line.strip())
-        if not match:
-            raise ValueError(f"SHA256SUMS 行格式错误：{line!r}")
-        entries[match.group(2)] = match.group(1).lower()
-    return entries
+def remote_assets(repo: str, tag: str) -> set[str]:
+    def query(endpoint: str, *flags: str) -> str:
+        return subprocess.run(["gh", "api", endpoint, *flags], capture_output=True,
+                              text=True, check=True).stdout.strip()
 
-
-def remote_assets(repo: str, tag: str) -> set[str] | None:
-    try:
-        proc = subprocess.run(
-            ["gh", "api", f"repos/{repo}/releases/tags/{tag}", "--jq", ".assets[].name"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return None
-    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+    release_id = query(f"repos/{repo}/releases/tags/{tag}", "--jq", ".id")
+    names = query(f"repos/{repo}/releases/{release_id}/assets", "--paginate", "--jq", ".[].name")
+    return set(names.splitlines())
 
 
 def main() -> int:
@@ -58,12 +35,19 @@ def main() -> int:
     parser.add_argument("--tag")
     args = parser.parse_args()
 
+    if bool(args.repo) != bool(args.tag):
+        parser.error("--repo 与 --tag 需要同时提供")
+
     release_dir = args.release_dir.resolve()
     sums_path = release_dir / "SHA256SUMS.txt"
     if not sums_path.is_file():
         print("ERROR: 缺少 SHA256SUMS.txt", file=sys.stderr)
         return 2
-    listed = parse_sums(sums_path)
+    try:
+        listed = parse_sums(sums_path)
+    except (ValueError, OSError) as exc:
+        print(f"ASSET_CHECK_FAIL: {exc}", file=sys.stderr)
+        return 1
     errors: list[str] = []
 
     for name, expected in listed.items():
@@ -78,14 +62,16 @@ def main() -> int:
         errors.append(f"磁盘文件未进清单：{name}")
 
     if args.repo and args.tag:
-        remote = remote_assets(args.repo, args.tag)
-        if remote is None:
-            print("WARN: 未取得远端资产列表（gh 不可用或未登录），跳过远端核对")
+        expected_remote = set(listed) | {sums_path.name}
+        try:
+            remote = remote_assets(args.repo, args.tag)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            errors.append(f"无法完成远端资产核对：{exc}")
         else:
-            for name in sorted(set(listed) - remote):
-                errors.append(f"清单项未上传到 Release：{name}")
-            for name in sorted(remote - set(listed)):
-                errors.append(f"Release 资产未进清单：{name}")
+            for name in sorted(expected_remote - remote):
+                errors.append(f"Release 缺少上传文件：{name}")
+            for name in sorted(remote - expected_remote):
+                errors.append(f"Release 出现清单外文件：{name}")
 
     if errors:
         print("ASSET_CHECK_FAIL")

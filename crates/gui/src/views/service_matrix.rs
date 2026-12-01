@@ -136,6 +136,39 @@ pub fn target_group_label(registry: &Registry, target_id: &str, locale: Locale) 
 }
 
 /// 渲染中性色「服务返回地区」徽章（严格遵守交互规范：地区代码本身用中性色，无信号显示「未观测」）。
+/// 结果页「服务返回地区」列：优先国家码；无国家码但有版次时显示「版次 XX」，
+/// 明确标注它不是地区（对照优化1原型 region 留空 + 版次说明），避免"未观测"误导为无结果。
+fn render_result_region_cell(
+    ui: &mut Ui,
+    r: &ResultRecord,
+    p: Palette,
+    locale: Locale,
+    is_narrow: bool,
+) {
+    if let Some(code) = r.service_observed.observed_country.as_deref() {
+        render_region_badge(ui, Some(code), p, locale);
+        return;
+    }
+    if let Some(edition) = edition_observance(r) {
+        // 版次用斜体+次级色，和国家码的等宽胶囊明显区分。
+        ui.add(
+            egui::Label::new(
+                RichText::new(translate(locale, "gui.matrix.region_edition", &[&edition]))
+                    .size(FONT_META)
+                    .italics()
+                    .color(p.text_secondary),
+            )
+            .wrap_mode(if is_narrow {
+                egui::TextWrapMode::Wrap
+            } else {
+                egui::TextWrapMode::Extend
+            }),
+        );
+        return;
+    }
+    render_region_badge(ui, None, p, locale);
+}
+
 fn render_region_badge(ui: &mut Ui, country: Option<&str>, p: Palette, locale: Locale) {
     if let Some(code) = country {
         egui::Frame::none()
@@ -170,18 +203,16 @@ fn render_region_badge(ui: &mut Ui, country: Option<&str>, p: Palette, locale: L
 /// 渲染服务短标识图标块（参考优化1 HTML 原型 `.service-icon`）。
 fn render_service_mark(ui: &mut Ui, target_id: &str, p: Palette) {
     let mark = service_mark(target_id);
-    egui::Frame::none()
-        .fill(p.accent_soft)
-        .rounding(Rounding::same(RADIUS_MD))
-        .show(ui, |ui| {
-            ui.set_min_size(vec2(28.0, 28.0));
-            ui.with_layout(
-                Layout::centered_and_justified(egui::Direction::LeftToRight),
-                |ui| {
-                    ui.label(RichText::new(mark).size(FONT_META).strong().color(p.accent));
-                },
-            );
-        });
+    // 固定 28×28：不能用 centered_and_justified——它在 horizontal 中会贪婪占满
+    // 剩余宽度，把后面的服务名 Label 挤成 0 宽（卡片里只剩首字母的根因）。
+    let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(rect, Rounding::same(RADIUS_MD), p.accent_soft);
+    ui.put(
+        rect,
+        egui::Label::new(RichText::new(mark).size(FONT_META).strong().color(p.accent))
+            .selectable(false),
+    );
 }
 
 /// 计算单条记录的传输可达性简述（供完整列表第二列次行展示）。
@@ -338,7 +369,29 @@ pub(super) fn priority(r: &ResultRecord) -> u8 {
     }
 }
 
+/// 从已有证据中读取服务版次（edition.gl / edition.hl），仅用于展示，不参与判定。
+/// 对应优化1原型：region 留空时仍显示「仅观察到版次 XX」，避免用户误以为完全没有结果。
+pub fn edition_observance(r: &ResultRecord) -> Option<String> {
+    for claim in ["edition.gl", "edition.hl"] {
+        if let Some(value) = r.evidence.iter().find(|e| e.claim == claim).and_then(|e| {
+            e.value
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+        }) {
+            return Some(value);
+        }
+    }
+    None
+}
+
 pub fn summary(r: &ResultRecord, locale: Locale) -> String {
+    // beta2 修复：版次证据已经是有效结果，必须对用户可见（GUI 零判定——只读展示）。
+    if r.reason.as_deref() == Some(reason::EDITION_ONLY) {
+        if let Some(edition) = edition_observance(r) {
+            return translate(locale, "gui.matrix.summary.edition_only", &[&edition]);
+        }
+    }
     let key = match r.reason.as_deref() {
         Some(reason::REDIRECT_TO_LOGIN) => "gui.matrix.summary.redirect_login",
         Some(reason::CAPTCHA_CHALLENGE) => "gui.matrix.summary.captcha",
@@ -1207,7 +1260,32 @@ pub fn render(
             .filter(|r| matches_group(&r.target))
             .collect();
         dest_rows.sort_by_key(|r| priority(r));
-        render_destination_map_card(ui, &dest_rows, locale, tier, show_tech, show_ip, p, actions);
+        // beta2 修复：链路地图是「传输层细节」，不是第二张服务结果表。
+        // 原型结果页只有一张服务列表；这里默认折叠，避免与服务矩阵重复、顶掉主列表。
+        let observed = dest_rows
+            .iter()
+            .filter(|r| r.destination.has_observation())
+            .count();
+        let has_mismatch = dest_rows.iter().any(|r| r.destination.has_risk_markers());
+        if observed > 0 {
+            egui::CollapsingHeader::new(
+                RichText::new(translate(
+                    locale,
+                    "gui.matrix.dest_details_toggle",
+                    &[&observed.to_string()],
+                ))
+                .size(FONT_META)
+                .color(p.text_secondary),
+            )
+            .id_salt("result_dest_details")
+            // 有落点异常时默认展开（风险不能被折叠藏起来）；否则折叠避免与主列表重复。
+            .default_open(has_mismatch)
+            .show(ui, |ui| {
+                render_destination_map_card(
+                    ui, &dest_rows, locale, tier, show_tech, show_ip, p, actions,
+                );
+            });
+        }
     }
 
     // ── 优化1 HTML 原型风格：顶部 4 卡可点击状态筛选条（本次选中 / 需关注 / 通过 / 待测／跳过）──
@@ -2013,12 +2091,7 @@ pub fn render(
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                render_region_badge(
-                                                    ui,
-                                                    r.service_observed.observed_country.as_deref(),
-                                                    p,
-                                                    locale,
-                                                );
+                                                render_result_region_cell(ui, r, p, locale, false);
                                             },
                                         );
                                     });

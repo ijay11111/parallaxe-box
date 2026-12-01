@@ -7,6 +7,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod ai_bridge;
+mod atomic_file;
 pub mod contracts;
 pub mod destination;
 pub mod distribution;
