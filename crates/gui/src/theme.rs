@@ -991,6 +991,124 @@ pub fn btn_danger_tonal(ui: &mut Ui, p: Palette, label: &str, enabled: bool) -> 
     )
 }
 
+/// 矢量三态复选框状态（未选 / 部分选 / 已选）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckState {
+    Unchecked,
+    Indeterminate,
+    Checked,
+}
+
+impl CheckState {
+    pub fn from_bool(checked: bool) -> Self {
+        if checked {
+            CheckState::Checked
+        } else {
+            CheckState::Unchecked
+        }
+    }
+
+    pub fn from_counts(selected: usize, total: usize) -> Self {
+        if total == 0 || selected == 0 {
+            CheckState::Unchecked
+        } else if selected >= total {
+            CheckState::Checked
+        } else {
+            CheckState::Indeterminate
+        }
+    }
+}
+
+/// 矢量绘制的固定尺寸三态复选框（18×18）：
+/// - 零文本字形依赖（明暗主题清晰可见、永无豆腐块与点击宽度抖动）；
+/// - 未选为高对比度空心圆角框，悬停高亮边框；
+/// - 部分选为柔和强调底 + 居中横杠；
+/// - 已选为实心主题强调底 + 高对比度矢量勾选折线。
+pub fn render_checkbox(
+    ui: &mut Ui,
+    p: Palette,
+    state: CheckState,
+    enabled: bool,
+) -> egui::Response {
+    let size = vec2(18.0, 18.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let resp = if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    };
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && (resp.hovered() || resp.has_focus());
+        let (fill, border_col, border_w) = match state {
+            CheckState::Unchecked => (
+                if hovered { p.surface_hover } else { p.card },
+                if hovered { p.accent } else { p.border_hover },
+                if hovered { 1.6_f32 } else { 1.4_f32 },
+            ),
+            CheckState::Indeterminate => (
+                p.accent_soft,
+                p.accent,
+                if hovered { 1.8_f32 } else { 1.5_f32 },
+            ),
+            CheckState::Checked => (
+                if enabled { p.accent } else { p.border },
+                if enabled { p.accent } else { p.border },
+                1.5_f32,
+            ),
+        };
+        let painter = ui.painter();
+        if hovered {
+            painter.rect_stroke(
+                rect.expand(1.5),
+                Rounding::same(5.5),
+                Stroke::new(1.2_f32, p.accent.gamma_multiply(0.45)),
+            );
+        }
+        painter.rect(
+            rect,
+            Rounding::same(4.0),
+            fill,
+            Stroke::new(border_w, border_col),
+        );
+        match state {
+            CheckState::Unchecked => {}
+            CheckState::Indeterminate => {
+                let y = rect.center().y;
+                painter.line_segment(
+                    [
+                        egui::pos2(rect.left() + 4.0, y),
+                        egui::pos2(rect.right() - 4.0, y),
+                    ],
+                    Stroke::new(2.0_f32, p.accent),
+                );
+            }
+            CheckState::Checked => {
+                let fg = if enabled { p.accent_fg } else { p.text_muted };
+                let p1 = egui::pos2(
+                    rect.left() + rect.width() * 0.23,
+                    rect.top() + rect.height() * 0.53,
+                );
+                let p2 = egui::pos2(
+                    rect.left() + rect.width() * 0.43,
+                    rect.top() + rect.height() * 0.72,
+                );
+                let p3 = egui::pos2(
+                    rect.left() + rect.width() * 0.78,
+                    rect.top() + rect.height() * 0.30,
+                );
+                painter.line_segment([p1, p2], Stroke::new(2.1_f32, fg));
+                painter.line_segment([p2, p3], Stroke::new(2.1_f32, fg));
+            }
+        }
+    }
+    resp
+}
+
 /// 严格按 4/8 间距（默认 16px）排布的等宽多列布局（取代默认 8px 挤贴的 `ui.columns`）。
 pub fn spaced_columns(
     ui: &mut Ui,

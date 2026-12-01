@@ -10,11 +10,11 @@ use parallaxe_core::targets::Registry;
 use crate::commands::StaticTargetExplain;
 use crate::state::AppState;
 use crate::theme::{
-    bind_status_label_plain, btn_outlined, btn_tonal, card_frame, confidence_label_plain,
-    expectation_status_label_plain, freshness_label_plain, layer_label_localized,
-    layer_ref_label_plain, observed_family_label, render_state_badge, requested_family_label,
-    source_label_plain, subtle_well_frame, Palette, ThemeMode, FONT_BODY, FONT_META, FONT_TITLE,
-    SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    bind_status_label_plain, btn_filled, btn_outlined, btn_tonal, card_frame,
+    confidence_label_plain, expectation_status_label_plain, freshness_label_plain,
+    layer_label_localized, layer_ref_label_plain, observed_family_label, render_state_badge,
+    requested_family_label, source_label_plain, subtle_well_frame, Palette, ThemeMode, FONT_BODY,
+    FONT_META, FONT_TITLE, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
 };
 use crate::views::{render_eligibility_notes_panel, service_matrix::service_name, UiAction};
 
@@ -157,25 +157,67 @@ pub fn render(
                     resp.on_hover_text(target_id);
                 }
                 if let Some(run) = state.active_run() {
-                    // beta2：把当前项加入/移出「重测选中」，可与其它结果一起重测。
-                    let in_reprobe = state.reprobe_selection.contains(target_id);
-                    let toggle_lbl = translate(
-                        locale,
-                        if in_reprobe {
-                            "gui.explain.reprobe_remove"
+                    if !run.is_fixture {
+                        let can_launch = !run.running;
+                        let in_reprobe = state.reprobe_selection.contains(target_id);
+                        let toggle_lbl = translate(
+                            locale,
+                            if in_reprobe {
+                                "gui.explain.reprobe_remove"
+                            } else {
+                                "gui.explain.reprobe_add"
+                            },
+                            &[],
+                        );
+                        let toggle_resp = if in_reprobe {
+                            btn_tonal(ui, p, &toggle_lbl, true)
                         } else {
-                            "gui.explain.reprobe_add"
-                        },
-                        &[],
-                    );
-                    if btn_outlined(ui, p, &toggle_lbl, true).clicked() {
-                        actions.push(UiAction::ToggleReprobeSelection(target_id.to_string()));
-                    }
-                    if !run.is_fixture
-                        && btn_outlined(ui, p, &translate(locale, "gui.explain.reprobe", &[]), true)
-                            .clicked()
-                    {
-                        actions.push(UiAction::RunSingleReprobe(target_id.to_string()));
+                            btn_outlined(ui, p, &toggle_lbl, true)
+                        };
+                        if toggle_resp.clicked() {
+                            actions.push(UiAction::ToggleReprobeSelection(target_id.to_string()));
+                        }
+
+                        let single_resp = btn_outlined(
+                            ui,
+                            p,
+                            &translate(locale, "gui.explain.reprobe", &[]),
+                            can_launch,
+                        );
+                        let single_resp = if !can_launch {
+                            single_resp.on_disabled_hover_text(translate(
+                                locale,
+                                "gui.explain.reprobe_running_hint",
+                                &[],
+                            ))
+                        } else {
+                            single_resp
+                        };
+                        if single_resp.clicked() {
+                            actions.push(UiAction::RunSingleReprobe(target_id.to_string()));
+                        }
+
+                        let sel_cnt = state.reprobe_selection.len();
+                        if sel_cnt > 0 {
+                            let batch_lbl = translate(
+                                locale,
+                                "gui.explain.reprobe_batch",
+                                &[&sel_cnt.to_string()],
+                            );
+                            let batch_resp = btn_filled(ui, p, &batch_lbl, can_launch);
+                            let batch_resp = if !can_launch {
+                                batch_resp.on_disabled_hover_text(translate(
+                                    locale,
+                                    "gui.explain.reprobe_running_hint",
+                                    &[],
+                                ))
+                            } else {
+                                batch_resp
+                            };
+                            if batch_resp.clicked() {
+                                actions.push(UiAction::RunReprobeTargets(state.reprobe_targets()));
+                            }
+                        }
                     }
                     if btn_tonal(
                         ui,

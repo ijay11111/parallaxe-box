@@ -19,9 +19,9 @@ use crate::schedule_ui::{
     IspHint, NetworkProfileKind, SchedulePrefs, TimeOfDayPolicy, GUI_MAX_INTERVAL_MS,
 };
 use crate::theme::{
-    btn_outlined, btn_tonal, card_frame, family_label, render_admonition, render_pill,
-    subtle_well_frame, DensityMode, Palette, ThemeMode, FONT_BODY, FONT_META, FONT_TITLE,
-    RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    btn_outlined, btn_tonal, card_frame, family_label, render_admonition, render_checkbox,
+    render_pill, subtle_well_frame, CheckState, DensityMode, Palette, ThemeMode, FONT_BODY,
+    FONT_META, FONT_TITLE, RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
 };
 use crate::views::{service_matrix::service_name, UiAction};
 
@@ -1013,8 +1013,8 @@ fn render_scrollable_target_groups(
                             .count();
                         let all_selected =
                             !member_ids.is_empty() && selected_count == member_ids.len();
-                        let partially_selected = selected_count > 0 && !all_selected;
-                        let mut group_checked = all_selected;
+                        let group_check_state =
+                            CheckState::from_counts(selected_count, member_ids.len());
                         let expand_id =
                             ui.make_persistent_id(("check_user_group_open", group_name));
                         let mut is_open = ui.ctx().data(|d| {
@@ -1023,9 +1023,7 @@ fn render_scrollable_target_groups(
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = SPACE_2;
-                            let cb = egui::Checkbox::new(&mut group_checked, "")
-                                .indeterminate(partially_selected);
-                            if ui.add(cb).clicked() {
+                            if render_checkbox(ui, p, group_check_state, true).clicked() {
                                 // F1 规范：空选或部分选中点击即全选，全选点击即清除该组。
                                 if all_selected {
                                     for id in &member_ids {
@@ -1118,8 +1116,8 @@ fn render_scrollable_target_groups(
                             .count();
                         let all_selected =
                             !member_ids.is_empty() && selected_count == member_ids.len();
-                        let partially_selected = selected_count > 0 && !all_selected;
-                        let mut group_checked = all_selected;
+                        let group_check_state =
+                            CheckState::from_counts(selected_count, member_ids.len());
                         let expand_id = ui.make_persistent_id((
                             "check_builtin_group_open",
                             &grp.id,
@@ -1130,9 +1128,7 @@ fn render_scrollable_target_groups(
                             .data(|d| d.get_temp::<bool>(expand_id).unwrap_or(grp.default_open));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = SPACE_2;
-                            let cb = egui::Checkbox::new(&mut group_checked, "")
-                                .indeterminate(partially_selected);
-                            if ui.add(cb).clicked() {
+                            if render_checkbox(ui, p, group_check_state, true).clicked() {
                                 // F1 规范：空选或部分选中点击即全选，全选点击即清除该组。
                                 if all_selected {
                                     for id in &member_ids {
@@ -1279,51 +1275,74 @@ fn render_target_row(
     show_tech: bool,
     actions: &mut Vec<UiAction>,
 ) -> bool {
-    let mut is_checked = checked_targets.contains(target.id());
+    let is_checked = checked_targets.contains(target.id());
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = SPACE_2;
-        if ui.checkbox(&mut is_checked, "").changed() {
-            changed = true;
-            if is_checked {
-                checked_targets.insert(target.id().to_string());
-            } else {
-                checked_targets.remove(target.id());
-            }
-        }
-        let title = service_name(target.id());
-        let label_text = if show_tech {
-            format!("{title} ({})", target.id())
-        } else {
-            title.to_string()
-        };
-        let btn = ui.add(
-            egui::Button::new(RichText::new(&label_text).size(FONT_BODY).color(
-                if in_active_scope {
-                    p.text_primary
+    let row_fill = if is_checked {
+        p.accent_soft.gamma_multiply(0.42)
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let row_stroke = if is_checked {
+        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.45))
+    } else {
+        Stroke::NONE
+    };
+    egui::Frame::none()
+        .fill(row_fill)
+        .stroke(row_stroke)
+        .rounding(Rounding::same(RADIUS_SM))
+        .inner_margin(Margin::symmetric(SPACE_1, 2.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_2;
+                if render_checkbox(ui, p, CheckState::from_bool(is_checked), true).clicked() {
+                    changed = true;
+                    if is_checked {
+                        checked_targets.remove(target.id());
+                    } else {
+                        checked_targets.insert(target.id().to_string());
+                    }
+                }
+                let title = service_name(target.id());
+                let label_text = if show_tech {
+                    format!("{title} ({})", target.id())
                 } else {
-                    p.text_secondary
-                },
-            ))
-            .frame(false)
-            .truncate(),
-        );
-        if btn.on_hover_text(target.host()).clicked() {
-            actions.push(UiAction::SelectTarget(target.id().to_string()));
-        }
-        if !is_narrow {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(target.host())
-                            .size(FONT_META)
-                            .color(p.text_muted),
-                    )
-                    .truncate(),
-                );
+                    title.to_string()
+                };
+                let label_rt = RichText::new(&label_text)
+                    .size(FONT_BODY)
+                    .color(if is_checked {
+                        p.accent
+                    } else if in_active_scope {
+                        p.text_primary
+                    } else {
+                        p.text_secondary
+                    });
+                let label_rt = if is_checked {
+                    label_rt.strong()
+                } else {
+                    label_rt
+                };
+                let btn = ui
+                    .add(egui::Button::new(label_rt).frame(false).truncate())
+                    .on_hover_text(target.host());
+                if btn.clicked() {
+                    actions.push(UiAction::SelectTarget(target.id().to_string()));
+                }
+                if !is_narrow {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(target.host())
+                                    .size(FONT_META)
+                                    .color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    });
+                }
             });
-        }
-    });
+        });
     changed
 }
 

@@ -1197,6 +1197,7 @@ impl ParallaxeGuiApp {
         self.show_ip = false;
         self.static_explain = None;
         self.state.selected_target_id = None;
+        self.state.reprobe_selection.clear();
         self.selftest_banner = None;
         self.resolved_link_report = None;
     }
@@ -1209,11 +1210,13 @@ impl ParallaxeGuiApp {
             self.settings_page = settings_page::SettingsPage::Root;
         }
     }
-    /// beta2 E4：目录变更后裁剪已失效的手选目标 ID，防止陈旧 ID 导致下次自选检测整组失败。
+    /// beta2 E4：目录变更后裁剪已失效的手选目标 ID 与重测勾选集合，防止陈旧 ID 导致下次检测整组失败。
     fn prune_stale_checked_targets(&mut self) {
         let before = self.checked_targets.len();
         self.checked_targets
             .retain(|id| self.registry.get(id).is_some());
+        self.state
+            .prune_reprobe_selection(|id| self.registry.get(id).is_some());
         let removed = before.saturating_sub(self.checked_targets.len());
         if removed > 0 {
             if self.checked_targets.is_empty() {
@@ -1281,6 +1284,52 @@ impl ParallaxeGuiApp {
         } else {
             self.start(GuiCommand::RunCheck { options });
         }
+    }
+
+    /// beta2：单选重测与多选重测的统一入口（去重、目录裁剪、判忙、预检预算门禁、新 run_id 不覆盖历史）。
+    fn start_reprobe_targets(&mut self, raw_targets: Vec<String>) {
+        self.prune_stale_checked_targets();
+        let mut seen = BTreeSet::new();
+        let targets: Vec<String> = raw_targets
+            .into_iter()
+            .filter(|id| self.registry.get(id).is_some() && seen.insert(id.clone()))
+            .collect();
+        if targets.is_empty() {
+            self.state.last_command_error = Some(
+                if self.state.current_locale() == Locale::EnUs {
+                    "No valid targets selected for re-probe."
+                } else {
+                    "请先勾选至少一个有效目标后再发起重测。"
+                }
+                .to_string(),
+            );
+            return;
+        }
+        let locale = self.state.current_locale();
+        let title = if targets.len() == 1 {
+            let name = crate::views::service_matrix::service_name(&targets[0]);
+            if locale == Locale::EnUs {
+                format!("Re-probe · {name}")
+            } else {
+                format!("单项重测 · {name}")
+            }
+        } else {
+            translate(
+                locale,
+                "gui.matrix.reprobe_selected",
+                &[&targets.len().to_string()],
+            )
+        };
+        let mut options = CheckOptions {
+            targets,
+            ipv4: self.ipv4_only,
+            fast: self.fast_mode,
+            run_id: Some(self.bus.next_run_id("run-reprobe")),
+            ..Default::default()
+        };
+        self.schedule_prefs.apply_to_options(&mut options);
+        self.apply_network_settings(&mut options);
+        self.start_with_preflight_gate(title, options, false);
     }
 
     fn build_active_scope_options(&self) -> (String, CheckOptions) {
@@ -1680,10 +1729,14 @@ impl ParallaxeGuiApp {
                 }
                 UiAction::RunCustomTargets(explicit) => {
                     self.prune_stale_checked_targets();
-                    let targets = if explicit.is_empty() {
+                    let targets: Vec<String> = if explicit.is_empty() {
                         self.checked_targets.iter().cloned().collect()
                     } else {
+                        let mut seen = BTreeSet::new();
                         explicit
+                            .into_iter()
+                            .filter(|id| self.registry.get(id).is_some() && seen.insert(id.clone()))
+                            .collect()
                     };
                     if targets.is_empty() {
                         self.state.last_command_error =
@@ -1709,20 +1762,20 @@ impl ParallaxeGuiApp {
                 UiAction::ToggleReprobeSelection(target_id) => {
                     self.state.toggle_reprobe(&target_id);
                 }
+                UiAction::ToggleReprobeVisible(visible_ids) => {
+                    self.state.toggle_reprobe_visible(&visible_ids);
+                }
+                UiAction::SetReprobeSelection(target_ids) => {
+                    self.state.replace_reprobe_selection(&target_ids);
+                }
                 UiAction::ClearReprobeSelection => {
                     self.state.reprobe_selection.clear();
                 }
+                UiAction::RunReprobeTargets(target_ids) => {
+                    self.start_reprobe_targets(target_ids);
+                }
                 UiAction::RunSingleReprobe(target_id) => {
-                    let mut options = CheckOptions {
-                        targets: vec![target_id],
-                        ipv4: self.ipv4_only,
-                        fast: self.fast_mode,
-                        run_id: Some(self.bus.next_run_id("run-reprobe")),
-                        ..Default::default()
-                    };
-                    self.schedule_prefs.apply_to_options(&mut options);
-                    self.apply_network_settings(&mut options);
-                    self.start(GuiCommand::RunCheck { options });
+                    self.start_reprobe_targets(vec![target_id]);
                 }
                 UiAction::RunFixture(case_id) => {
                     let options = CheckOptions {
@@ -5487,5 +5540,135 @@ mod rework_tests {
                 .map(|r| r.exit_code),
             Some(original_exit)
         );
+    }
+
+    #[test]
+    fn reprobe_lifecycle_guards_and_view_modes() {
+        let mut registry = Registry::embedded().expect("embedded");
+        registry.set_distribution_mode(true);
+        let ctx = egui::Context::default();
+        let mut app = ParallaxeGuiApp::new(registry, ctx.clone());
+
+        // 加载两条离线样本用于测试 run 切换与 fixture vs 非 fixture 显示差异
+        for fx in ["gemini-positive", "books-missing"] {
+            app.dispatch_actions(&ctx, vec![UiAction::RunFixture(fx.to_string())]);
+            for _ in 0..80 {
+                app.drain_worker();
+                if !app.pending {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(app.state.run_order.len() >= 2);
+        let first_run = app.state.run_order[0].clone();
+        let active_run = app.state.active_run_id.clone().expect("active run");
+
+        // 1) Fixture 运行禁止展示无效的重测勾选/加入重测入口
+        app.navigate(ActiveTab::Services);
+        app.state.service_view_mode = crate::state::ServiceViewMode::Cards;
+        let fx_cards = frame(&mut app, &ctx, 1280., vec![]);
+        assert!(
+            !fx_cards.iter().any(|(t, _)| t.contains("勾选需关注")),
+            "fixture run should not show quick reprobe selection"
+        );
+
+        // 2) 将当前 run 模拟为真实网络检测结果（is_fixture = false），验证极简卡片与表格双视图均支持选集条与筛选外计数
+        app.state.runs.get_mut(&active_run).unwrap().is_fixture = false;
+        let first_target = app
+            .state
+            .active_run()
+            .unwrap()
+            .ordered_results()
+            .first()
+            .expect("at least one result")
+            .target
+            .clone();
+        app.dispatch_actions(
+            &ctx,
+            vec![
+                UiAction::ToggleReprobeSelection(first_target.clone()),
+                UiAction::ToggleReprobeSelection("google.search".to_string()),
+            ],
+        );
+        // 筛选到一个肯定匹配不到 google.search 的关键字，使至少 1 项落在当前筛选外
+        app.state.search_query = first_target.clone();
+        for mode in [
+            crate::state::ServiceViewMode::Cards,
+            crate::state::ServiceViewMode::Table,
+        ] {
+            app.state.service_view_mode = mode;
+            let texts = frame(&mut app, &ctx, 1280., vec![]);
+            assert!(
+                texts
+                    .iter()
+                    .any(|(t, _)| t.contains("已勾选") && t.contains("待重测")),
+                "{mode:?} should show reprobe selection bar"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t.contains("重测选中")),
+                "{mode:?} should show reprobe selected button"
+            );
+            assert!(
+                texts.iter().any(|(t, _)| t.contains("筛选外")),
+                "{mode:?} should show outside-filter count notice"
+            );
+        }
+        app.state.search_query.clear();
+
+        // 3) 过期目标清理同时同步清理 reprobe_selection
+        app.state
+            .reprobe_selection
+            .insert("nonexistent.deleted.target".to_string());
+        app.prune_stale_checked_targets();
+        assert!(
+            !app.state
+                .reprobe_selection
+                .contains("nonexistent.deleted.target"),
+            "pruning stale targets should also prune reprobe_selection"
+        );
+
+        // 4) 运行中点击 RunSingleReprobe 必须被执行守卫拦截，不得绕过预检直接发包
+        app.pending = true;
+        app.state.last_command_error = None;
+        app.dispatch_actions(&ctx, vec![UiAction::RunSingleReprobe(first_target.clone())]);
+        assert!(
+            app.state.last_command_error.is_some(),
+            "RunSingleReprobe while busy should report error instead of launching"
+        );
+        app.pending = false;
+        app.state.last_command_error = None;
+
+        // 5) 超过 30 项的批量重测必须走预检与预算确认弹窗，且取消弹窗不丢失勾选集
+        let many_targets: Vec<String> = app
+            .registry
+            .entries()
+            .iter()
+            .take(32)
+            .map(|t| t.id().to_string())
+            .collect();
+        assert!(many_targets.len() > 30);
+        app.state.replace_reprobe_selection(&many_targets);
+        app.dispatch_actions(
+            &ctx,
+            vec![UiAction::RunReprobeTargets(many_targets.clone())],
+        );
+        assert!(
+            app.preflight_modal.is_some(),
+            "reprobe > 30 targets should open preflight budget modal"
+        );
+        // 取消弹窗后选集应保留
+        app.dispatch_actions(&ctx, vec![UiAction::ClosePreflightModal]);
+        assert!(app.preflight_modal.is_none());
+        assert_eq!(app.state.reprobe_selection.len(), many_targets.len());
+
+        // 6) 切换历史 run 必须清空旧 run 的重测勾选，避免跨轮误测，且历史 run 列表完整保留
+        let run_count_before = app.state.run_order.len();
+        app.dispatch_actions(&ctx, vec![UiAction::SelectRun(first_run)]);
+        assert!(
+            app.state.reprobe_selection.is_empty(),
+            "switching runs should clear reprobe_selection"
+        );
+        assert_eq!(app.state.run_order.len(), run_count_before);
     }
 }

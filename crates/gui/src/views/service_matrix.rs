@@ -12,10 +12,10 @@ use crate::{
     layout::{ActiveTab, ViewportTier},
     state::{AppState, RunView, ServiceFilterBucket, ServiceSortOrder, ServiceViewMode},
     theme::{
-        btn_outlined, btn_tonal, card_frame, render_admonition, render_pill, render_state_badge,
-        spaced_columns, state_badge, subtle_well_frame, Palette, TableDensity, ThemeMode,
-        FONT_BODY, FONT_DISPLAY, FONT_META, FONT_TITLE, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_1,
-        SPACE_2, SPACE_3, SPACE_4,
+        btn_filled, btn_outlined, btn_tonal, card_frame, render_admonition, render_checkbox,
+        render_pill, render_state_badge, spaced_columns, state_badge, subtle_well_frame,
+        CheckState, Palette, TableDensity, ThemeMode, FONT_BODY, FONT_DISPLAY, FONT_META,
+        FONT_TITLE, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
     },
     views::{
         eligibility_badge_button, format_eligibility_summary, render_eligibility_notes_panel,
@@ -475,11 +475,14 @@ pub fn finding(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn operations(
     ui: &mut Ui,
     r: &ResultRecord,
     p: Palette,
     locale: Locale,
+    can_select_reprobe: bool,
+    can_launch_reprobe: bool,
     actions: &mut Vec<UiAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -488,6 +491,46 @@ fn operations(
             && btn_tonal(ui, p, &translate(locale, "gui.matrix.open_plan", &[]), true).clicked()
         {
             actions.push(UiAction::OpenPlan(r.target.clone()));
+        }
+        if can_select_reprobe {
+            let reprobe_resp = ui.add_enabled(
+                can_launch_reprobe,
+                egui::Button::new(
+                    RichText::new(translate(locale, "gui.matrix.reprobe_one", &[]))
+                        .size(FONT_META)
+                        .color(if can_launch_reprobe {
+                            p.accent
+                        } else {
+                            p.text_muted
+                        }),
+                )
+                .fill(if can_launch_reprobe {
+                    p.accent_soft.gamma_multiply(0.55)
+                } else {
+                    p.card_alt
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if can_launch_reprobe {
+                        p.accent.gamma_multiply(0.55)
+                    } else {
+                        p.border_subtle
+                    },
+                ))
+                .rounding(Rounding::same(RADIUS_SM)),
+            );
+            let reprobe_resp = if can_launch_reprobe {
+                reprobe_resp.on_hover_text(translate(locale, "gui.matrix.reprobe_one_hint", &[]))
+            } else {
+                reprobe_resp.on_disabled_hover_text(translate(
+                    locale,
+                    "gui.matrix.reprobe_running_hint",
+                    &[],
+                ))
+            };
+            if reprobe_resp.clicked() {
+                actions.push(UiAction::RunSingleReprobe(r.target.clone()));
+            }
         }
         if ui
             .link(translate(locale, "gui.matrix.evidence_detail", &[]))
@@ -1556,8 +1599,26 @@ pub fn render(
 
         let shown_count = rows.len() + skipped_rows.len();
         let any_filter = state.has_active_filters() || group_filter.is_some();
+        let can_select_reprobe = !is_fixture_run;
+        let can_launch_reprobe = !is_fixture_run && !is_running;
+        let mut visible_selectable_ids: Vec<String> = Vec::with_capacity(shown_count);
+        for r in &rows {
+            visible_selectable_ids.push(r.target.clone());
+        }
+        for (tid, _) in &skipped_rows {
+            visible_selectable_ids.push((*tid).to_string());
+        }
+        let attention_visible_ids: Vec<String> = rows
+            .iter()
+            .filter(|r| r.state != State::Ok)
+            .map(|r| r.target.clone())
+            .collect();
+        let (reprobe_total, reprobe_visible, reprobe_hidden) =
+            state.reprobe_selection_counts(&visible_selectable_ids);
+        let visible_check_state =
+            CheckState::from_counts(reprobe_visible, visible_selectable_ids.len());
 
-        // ── 显示元信息条（当前显示 X 项 · 本轮 Y 项 + 清除筛选 + 重测当前异常项）──────────
+        // ── 显示元信息条（当前显示 X 项 · 本轮 Y 项 + 快捷勾选 + 清除筛选）──────────────────
         if total_run_count > 0 && (show_stat_cards || any_filter || total_run_count > 1) {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
@@ -1572,33 +1633,44 @@ pub fn render(
                     .size(FONT_META)
                     .color(p.text_muted),
                 );
-                // beta2 网络稳定性：用户主动勾选一个或多个结果重测。
-                // 复用 RunCustomTargets（新 run_id、走预检、不覆盖历史），零自动重试。
-                let reprobe_count = state.reprobe_selection.len();
-                if reprobe_count > 0 && !is_fixture_run && !is_running {
-                    let lbl = translate(
-                        locale,
-                        "gui.matrix.reprobe_selected",
-                        &[&reprobe_count.to_string()],
-                    );
-                    if btn_tonal(ui, p, &lbl, true).clicked() {
-                        actions.push(UiAction::RunCustomTargets(state.reprobe_targets()));
-                    }
+                if can_select_reprobe && reprobe_total == 0 && !visible_selectable_ids.is_empty() {
                     if ui
                         .link(
-                            RichText::new(translate(locale, "gui.matrix.reprobe_clear", &[]))
-                                .size(FONT_META)
-                                .color(p.text_muted),
+                            RichText::new(translate(
+                                locale,
+                                "gui.matrix.reprobe_select_visible",
+                                &[&visible_selectable_ids.len().to_string()],
+                            ))
+                            .size(FONT_META)
+                            .color(p.accent),
                         )
                         .clicked()
                     {
-                        actions.push(UiAction::ClearReprobeSelection);
+                        actions.push(UiAction::ToggleReprobeVisible(
+                            visible_selectable_ids.clone(),
+                        ));
+                    }
+                    if !attention_visible_ids.is_empty()
+                        && state.filter_bucket != ServiceFilterBucket::Attention
+                        && ui
+                            .link(
+                                RichText::new(translate(
+                                    locale,
+                                    "gui.matrix.reprobe_select_attention",
+                                    &[&attention_visible_ids.len().to_string()],
+                                ))
+                                .size(FONT_META)
+                                .color(p.warning_fg),
+                            )
+                            .clicked()
+                    {
+                        actions.push(UiAction::SetReprobeSelection(attention_visible_ids.clone()));
                     }
                 }
                 if state.filter_bucket == ServiceFilterBucket::Attention
                     && !rows.is_empty()
-                    && !is_fixture_run
-                    && !is_running
+                    && can_launch_reprobe
+                    && reprobe_total == 0
                 {
                     let retry_lbl = translate(
                         locale,
@@ -1607,7 +1679,7 @@ pub fn render(
                     );
                     if btn_outlined(ui, p, &retry_lbl, true).clicked() {
                         let ids: Vec<String> = rows.iter().map(|r| r.target.clone()).collect();
-                        actions.push(UiAction::RunCustomTargets(ids));
+                        actions.push(UiAction::RunReprobeTargets(ids));
                     }
                 }
                 if any_filter {
@@ -1626,6 +1698,122 @@ pub fn render(
                     });
                 }
             });
+            ui.add_space(SPACE_2);
+        }
+
+        // ── 批量重测选中操作条（非 fixture 且已勾选 ≥1 项时常驻显眼提示，运行中禁用但不消失）───
+        if can_select_reprobe && reprobe_total > 0 {
+            egui::Frame::none()
+                .fill(p.accent_soft)
+                .stroke(Stroke::new(1.0_f32, p.accent))
+                .rounding(Rounding::same(RADIUS_MD))
+                .inner_margin(Margin::symmetric(SPACE_3, SPACE_2))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                        if !visible_selectable_ids.is_empty()
+                            && render_checkbox(ui, p, visible_check_state, true)
+                                .on_hover_text(translate(
+                                    locale,
+                                    "gui.matrix.reprobe_header_hint",
+                                    &[],
+                                ))
+                                .clicked()
+                        {
+                            actions.push(UiAction::ToggleReprobeVisible(
+                                visible_selectable_ids.clone(),
+                            ));
+                        }
+                        ui.label(
+                            RichText::new(translate(
+                                locale,
+                                "gui.matrix.reprobe_bar_count",
+                                &[&reprobe_total.to_string()],
+                            ))
+                            .size(FONT_BODY)
+                            .strong()
+                            .color(p.text_primary),
+                        );
+                        if reprobe_hidden > 0 {
+                            ui.label(
+                                RichText::new(translate(
+                                    locale,
+                                    "gui.matrix.reprobe_bar_hidden",
+                                    &[&reprobe_hidden.to_string()],
+                                ))
+                                .size(FONT_META)
+                                .color(p.text_secondary),
+                            );
+                        }
+                        let run_lbl = translate(
+                            locale,
+                            "gui.matrix.reprobe_selected",
+                            &[&reprobe_total.to_string()],
+                        );
+                        let run_resp = btn_filled(ui, p, &run_lbl, can_launch_reprobe);
+                        let run_resp = if !can_launch_reprobe {
+                            run_resp.on_disabled_hover_text(translate(
+                                locale,
+                                "gui.matrix.reprobe_running_hint",
+                                &[],
+                            ))
+                        } else {
+                            run_resp
+                        };
+                        if run_resp.clicked() {
+                            actions.push(UiAction::RunReprobeTargets(state.reprobe_targets()));
+                        }
+                        if reprobe_visible < visible_selectable_ids.len()
+                            && btn_outlined(
+                                ui,
+                                p,
+                                &translate(
+                                    locale,
+                                    "gui.matrix.reprobe_select_visible",
+                                    &[&visible_selectable_ids.len().to_string()],
+                                ),
+                                true,
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::ToggleReprobeVisible(
+                                visible_selectable_ids.clone(),
+                            ));
+                        }
+                        if reprobe_hidden > 0 && reprobe_visible > 0 {
+                            let visible_only: Vec<String> = visible_selectable_ids
+                                .iter()
+                                .filter(|id| state.reprobe_selection.contains(*id))
+                                .cloned()
+                                .collect();
+                            if ui
+                                .link(
+                                    RichText::new(translate(
+                                        locale,
+                                        "gui.matrix.reprobe_keep_visible",
+                                        &[&reprobe_visible.to_string()],
+                                    ))
+                                    .size(FONT_META)
+                                    .color(p.accent),
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::SetReprobeSelection(visible_only));
+                            }
+                        }
+                        if ui
+                            .link(
+                                RichText::new(translate(locale, "gui.matrix.reprobe_clear", &[]))
+                                    .size(FONT_META)
+                                    .color(p.text_secondary),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::ClearReprobeSelection);
+                        }
+                    });
+                });
             ui.add_space(SPACE_2);
         }
 
@@ -1690,8 +1878,6 @@ pub fn render(
         }
 
         let mut toggled_elig: Option<String> = None;
-        // beta2 网络稳定性：勾选框在借用 rows 的闭包内只收集，循环结束后再改 state。
-        let mut toggled_reprobe: Option<String> = None;
         let user_imp_lbl = translate(locale, "gui.matrix.user_imported", &[]);
         let selected_target_id = state.selected_target_id.clone();
 
@@ -1765,12 +1951,18 @@ pub fn render(
                         CardEntry::Result(r) => {
                             let is_selected =
                                 selected_target_id.as_deref() == Some(r.target.as_str());
-                            let (fill, stroke) = if is_selected {
-                                (p.accent_soft, Stroke::new(1.5_f32, p.accent))
-                            } else {
-                                (p.card, Stroke::new(1.0_f32, p.border))
+                            let is_checked =
+                                can_select_reprobe && state.reprobe_selection.contains(&r.target);
+                            let (fill, stroke) = match (is_selected, is_checked) {
+                                (true, true) => (p.accent_soft, Stroke::new(2.0_f32, p.accent)),
+                                (true, false) => (p.surface_hover, Stroke::new(1.5_f32, p.accent)),
+                                (false, true) => (
+                                    p.accent_soft.gamma_multiply(0.55),
+                                    Stroke::new(1.5_f32, p.accent),
+                                ),
+                                (false, false) => (p.card, Stroke::new(1.0_f32, p.border)),
                             };
-                            let card_resp = egui::Frame::none()
+                            egui::Frame::none()
                                 .fill(fill)
                                 .stroke(stroke)
                                 .rounding(Rounding::same(RADIUS_LG))
@@ -1778,21 +1970,46 @@ pub fn render(
                                 .show(col_ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.set_min_height(106.0);
-                                    // 行 1：服务图标 + 服务名称 + 右侧中性色「服务返回地区」
+                                    // 行 1：复选框（非 fixture）+ 服务图标 + 服务名称（点标题看详情）+ 右侧地区徽章
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SPACE_2;
+                                        if can_select_reprobe
+                                            && render_checkbox(
+                                                ui,
+                                                p,
+                                                CheckState::from_bool(is_checked),
+                                                true,
+                                            )
+                                            .on_hover_text(translate(
+                                                locale,
+                                                "gui.matrix.reprobe_toggle_hint",
+                                                &[],
+                                            ))
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::ToggleReprobeSelection(
+                                                r.target.clone(),
+                                            ));
+                                        }
                                         if avail_w >= 460.0 {
                                             render_service_mark(ui, &r.target, p);
                                         }
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(service_name(&r.target))
-                                                    .size(FONT_BODY)
-                                                    .strong()
-                                                    .color(p.text_primary),
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(service_name(&r.target))
+                                                        .size(FONT_BODY)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
                                             )
-                                            .truncate(),
-                                        );
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::SelectTarget(r.target.clone()));
+                                        }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
@@ -1806,10 +2023,23 @@ pub fn render(
                                         );
                                     });
                                     ui.add_space(SPACE_2);
-                                    // 行 2：9 态语义徽章 + 右侧 ↗ 提示
+                                    // 行 2：9 态语义徽章 + 已选重测徽章 + 右侧快捷重测 & 详情入口
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SPACE_2;
                                         render_state_badge(ui, r.state, theme, locale, true);
+                                        if is_checked {
+                                            render_pill(
+                                                ui,
+                                                &translate(
+                                                    locale,
+                                                    "gui.matrix.reprobe_selected_badge",
+                                                    &[],
+                                                ),
+                                                p.accent,
+                                                p.card,
+                                                p.accent,
+                                            );
+                                        }
                                         if r.origin.as_deref() == Some(ORIGIN_USER_IMPORTED) {
                                             render_pill(
                                                 ui,
@@ -1822,42 +2052,111 @@ pub fn render(
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                ui.label(
-                                                    RichText::new("↗")
-                                                        .size(FONT_TITLE)
-                                                        .color(p.accent),
-                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new("↗")
+                                                                .size(FONT_TITLE)
+                                                                .color(p.accent),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .on_hover_text(translate(
+                                                        locale,
+                                                        "gui.matrix.evidence_detail",
+                                                        &[],
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::SelectTarget(
+                                                        r.target.clone(),
+                                                    ));
+                                                }
+                                                if can_select_reprobe {
+                                                    let rep_btn = ui.add_enabled(
+                                                        can_launch_reprobe,
+                                                        egui::Button::new(
+                                                            RichText::new(translate(
+                                                                locale,
+                                                                "gui.matrix.reprobe_one",
+                                                                &[],
+                                                            ))
+                                                            .size(FONT_META)
+                                                            .color(if can_launch_reprobe {
+                                                                p.accent
+                                                            } else {
+                                                                p.text_muted
+                                                            }),
+                                                        )
+                                                        .fill(p.card)
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            if can_launch_reprobe {
+                                                                p.accent.gamma_multiply(0.5)
+                                                            } else {
+                                                                p.border_subtle
+                                                            },
+                                                        ))
+                                                        .rounding(Rounding::same(RADIUS_SM)),
+                                                    );
+                                                    let rep_btn = if can_launch_reprobe {
+                                                        rep_btn.on_hover_text(translate(
+                                                            locale,
+                                                            "gui.matrix.reprobe_one_hint",
+                                                            &[],
+                                                        ))
+                                                    } else {
+                                                        rep_btn.on_disabled_hover_text(translate(
+                                                            locale,
+                                                            "gui.matrix.reprobe_running_hint",
+                                                            &[],
+                                                        ))
+                                                    };
+                                                    if rep_btn.clicked() {
+                                                        actions.push(UiAction::RunSingleReprobe(
+                                                            r.target.clone(),
+                                                        ));
+                                                    }
+                                                }
                                             },
                                         );
                                     });
                                     ui.add_space(SPACE_2);
-                                    // 行 3：简洁一行原因说明
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(summary(r, locale))
-                                                .size(FONT_META)
-                                                .color(p.text_secondary),
+                                    // 行 3：简洁一行原因说明（点摘要区也可打开详情，与左上复选框完全不重叠）
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(summary(r, locale))
+                                                    .size(FONT_META)
+                                                    .color(p.text_secondary),
+                                            )
+                                            .wrap()
+                                            .sense(Sense::click()),
                                         )
-                                        .wrap(),
-                                    );
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::SelectTarget(r.target.clone()));
+                                    }
                                 });
-                            let click = col_ui.interact(
-                                card_resp.response.rect,
-                                col_ui.make_persistent_id(("svc_card", &r.target)),
-                                Sense::click(),
-                            );
-                            if click.clicked() {
-                                actions.push(UiAction::SelectTarget(r.target.clone()));
-                            }
                         }
                         CardEntry::Skipped(tid, rsn) => {
                             let is_selected = selected_target_id.as_deref() == Some(*tid);
-                            let (fill, stroke) = if is_selected {
-                                (p.accent_soft, Stroke::new(1.5_f32, p.accent))
-                            } else {
-                                (p.card_alt, Stroke::new(1.0_f32, p.border_subtle))
+                            let is_checked =
+                                can_select_reprobe && state.reprobe_selection.contains(*tid);
+                            let (fill, stroke) = match (is_selected, is_checked) {
+                                (true, true) => (p.accent_soft, Stroke::new(2.0_f32, p.accent)),
+                                (true, false) => (p.surface_hover, Stroke::new(1.5_f32, p.accent)),
+                                (false, true) => (
+                                    p.accent_soft.gamma_multiply(0.55),
+                                    Stroke::new(1.5_f32, p.accent),
+                                ),
+                                (false, false) => {
+                                    (p.card_alt, Stroke::new(1.0_f32, p.border_subtle))
+                                }
                             };
-                            let card_resp = egui::Frame::none()
+                            egui::Frame::none()
                                 .fill(fill)
                                 .stroke(stroke)
                                 .rounding(Rounding::same(RADIUS_LG))
@@ -1867,18 +2166,44 @@ pub fn render(
                                     ui.set_min_height(106.0);
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = SPACE_2;
+                                        if can_select_reprobe
+                                            && render_checkbox(
+                                                ui,
+                                                p,
+                                                CheckState::from_bool(is_checked),
+                                                true,
+                                            )
+                                            .on_hover_text(translate(
+                                                locale,
+                                                "gui.matrix.reprobe_toggle_hint",
+                                                &[],
+                                            ))
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::ToggleReprobeSelection(
+                                                (*tid).to_string(),
+                                            ));
+                                        }
                                         if avail_w >= 460.0 {
                                             render_service_mark(ui, tid, p);
                                         }
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(service_name(tid))
-                                                    .size(FONT_BODY)
-                                                    .strong()
-                                                    .color(p.text_primary),
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new(service_name(tid))
+                                                        .size(FONT_BODY)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                )
+                                                .truncate()
+                                                .sense(Sense::click()),
                                             )
-                                            .truncate(),
-                                        );
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            actions
+                                                .push(UiAction::SelectTarget((*tid).to_string()));
+                                        }
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
@@ -1901,32 +2226,42 @@ pub fn render(
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
-                                                ui.label(
-                                                    RichText::new("↗")
-                                                        .size(FONT_TITLE)
-                                                        .color(p.text_muted),
-                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new("↗")
+                                                                .size(FONT_TITLE)
+                                                                .color(p.text_muted),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::SelectTarget(
+                                                        (*tid).to_string(),
+                                                    ));
+                                                }
                                             },
                                         );
                                     });
                                     ui.add_space(SPACE_2);
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(plain_skip_brief(rsn, locale))
-                                                .size(FONT_META)
-                                                .color(p.text_muted),
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                RichText::new(plain_skip_brief(rsn, locale))
+                                                    .size(FONT_META)
+                                                    .color(p.text_muted),
+                                            )
+                                            .wrap()
+                                            .sense(Sense::click()),
                                         )
-                                        .wrap(),
-                                    );
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::SelectTarget((*tid).to_string()));
+                                    }
                                 });
-                            let click = col_ui.interact(
-                                card_resp.response.rect,
-                                col_ui.make_persistent_id(("svc_card_skip", tid)),
-                                Sense::click(),
-                            );
-                            if click.clicked() {
-                                actions.push(UiAction::SelectTarget((*tid).to_string()));
-                            }
                         }
                     }
                 });
@@ -1943,6 +2278,8 @@ pub fn render(
                 }
                 ui.push_id(&r.target, |ui| {
                     let is_selected = selected_target_id.as_deref() == Some(r.target.as_str());
+                    let is_checked =
+                        can_select_reprobe && state.reprobe_selection.contains(&r.target);
                     let is_alert = matches!(
                         r.state,
                         State::Restricted
@@ -1952,6 +2289,8 @@ pub fn render(
                     );
                     let row_bg = if is_selected {
                         p.accent_soft
+                    } else if is_checked {
+                        p.accent_soft.gamma_multiply(0.55)
                     } else if is_alert {
                         p.warning_bg.gamma_multiply(0.45)
                     } else {
@@ -1961,8 +2300,12 @@ pub fn render(
                     egui::Frame::none()
                         .fill(row_bg)
                         .stroke(Stroke::new(
-                            if is_selected { 1.5_f32 } else { 1.0_f32 },
-                            if is_selected {
+                            if is_selected || is_checked {
+                                1.5_f32
+                            } else {
+                                1.0_f32
+                            },
+                            if is_selected || is_checked {
                                 p.accent
                             } else {
                                 p.border_subtle
@@ -1974,15 +2317,13 @@ pub fn render(
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
-                                // beta2：勾选此项以加入「重测选中」；不自动发包。
-                                let checked = state.reprobe_selection.contains(&r.target);
-                                let mark = if checked { "✓" } else { "□" };
-                                if ui
-                                    .button(RichText::new(mark).size(FONT_BODY).color(if checked {
-                                        p.accent
-                                    } else {
-                                        p.text_muted
-                                    }))
+                                if can_select_reprobe
+                                    && render_checkbox(
+                                        ui,
+                                        p,
+                                        CheckState::from_bool(is_checked),
+                                        true,
+                                    )
                                     .on_hover_text(translate(
                                         locale,
                                         "gui.matrix.reprobe_toggle_hint",
@@ -1990,7 +2331,8 @@ pub fn render(
                                     ))
                                     .clicked()
                                 {
-                                    toggled_reprobe = Some(r.target.clone());
+                                    actions
+                                        .push(UiAction::ToggleReprobeSelection(r.target.clone()));
                                 }
                                 if ui
                                     .add(
@@ -2005,6 +2347,19 @@ pub fn render(
                                     .clicked()
                                 {
                                     actions.push(UiAction::SelectTarget(r.target.clone()));
+                                }
+                                if is_checked {
+                                    render_pill(
+                                        ui,
+                                        &translate(
+                                            locale,
+                                            "gui.matrix.reprobe_selected_badge",
+                                            &[],
+                                        ),
+                                        p.accent,
+                                        p.card,
+                                        p.accent,
+                                    );
                                 }
                                 if r.origin.as_deref() == Some(ORIGIN_USER_IMPORTED) {
                                     render_pill(
@@ -2074,61 +2429,94 @@ pub fn render(
                                 );
                             }
                             ui.add_space(SPACE_2);
-                            operations(ui, r, p, locale, actions);
+                            operations(
+                                ui,
+                                r,
+                                p,
+                                locale,
+                                can_select_reprobe,
+                                can_launch_reprobe,
+                                actions,
+                            );
                         });
                 });
             }
             for (tid, rsn) in &skipped_rows {
                 ui.add_space(SPACE_2);
-                subtle_well_frame(p).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
-                        if ui
-                            .link(
-                                RichText::new(service_name(tid))
-                                    .strong()
-                                    .color(p.text_primary),
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::SelectTarget((*tid).to_string()));
-                        }
-                        render_pill(
-                            ui,
-                            &translate(locale, "gui.matrix.skipped_badge", &[]),
-                            p.text_secondary,
-                            p.card,
-                            p.border,
+                let is_checked = can_select_reprobe && state.reprobe_selection.contains(*tid);
+                egui::Frame::none()
+                    .fill(if is_checked {
+                        p.accent_soft.gamma_multiply(0.55)
+                    } else {
+                        p.card_alt
+                    })
+                    .stroke(Stroke::new(
+                        if is_checked { 1.5_f32 } else { 1.0_f32 },
+                        if is_checked {
+                            p.accent
+                        } else {
+                            p.border_subtle
+                        },
+                    ))
+                    .rounding(Rounding::same(RADIUS_MD))
+                    .inner_margin(Margin::same(SPACE_3))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                            if can_select_reprobe
+                                && render_checkbox(ui, p, CheckState::from_bool(is_checked), true)
+                                    .on_hover_text(translate(
+                                        locale,
+                                        "gui.matrix.reprobe_toggle_hint",
+                                        &[],
+                                    ))
+                                    .clicked()
+                            {
+                                actions.push(UiAction::ToggleReprobeSelection((*tid).to_string()));
+                            }
+                            if ui
+                                .link(
+                                    RichText::new(service_name(tid))
+                                        .strong()
+                                        .color(p.text_primary),
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::SelectTarget((*tid).to_string()));
+                            }
+                            render_pill(
+                                ui,
+                                &translate(locale, "gui.matrix.skipped_badge", &[]),
+                                p.text_secondary,
+                                p.card,
+                                p.border,
+                            );
+                            render_region_badge(ui, None, p, locale);
+                        });
+                        ui.label(
+                            RichText::new(plain_skip_brief(rsn, locale))
+                                .size(FONT_META)
+                                .color(p.text_muted),
                         );
-                        render_region_badge(ui, None, p, locale);
                     });
-                    ui.label(
-                        RichText::new(plain_skip_brief(rsn, locale))
-                            .size(FONT_META)
-                            .color(p.text_muted),
-                    );
-                });
             }
             if let Some(id) = toggled_elig {
                 state.toggle_eligibility_expanded(&id);
-            }
-            if let Some(id) = toggled_reprobe {
-                state.toggle_reprobe(&id);
             }
             return;
         }
 
         // 桌面端完整列表：固定四核心列（服务名称 / 可达性与判定 / 服务返回地区 / 检测执行）+ 操作
         let col_gap = SPACE_2;
-        let col_service = 186.0_f32;
+        let col_service = 196.0_f32;
         let col_verdict = 190.0_f32;
         let col_region = 104.0_f32;
-        let col_ops = 200.0_f32;
+        let col_ops = 224.0_f32;
         let fixed_sum = col_service + col_verdict + col_region + col_ops + col_gap * 4.0;
         let table_outer_w = ui.available_width();
         let avail_inner = (table_outer_w - SPACE_4 - 6.0).max(0.0);
-        let col_exec = (avail_inner - fixed_sum).max(180.0);
+        let col_exec = (avail_inner - fixed_sum).max(176.0);
         let widths = [col_service, col_verdict, col_region, col_exec, col_ops];
         let total_w: f32 = widths.iter().sum::<f32>() + col_gap * 4.0 + SPACE_4;
         let row_h = table_density.row_height();
@@ -2154,24 +2542,49 @@ pub fn render(
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.set_min_width(total_w.min(table_outer_w - 2.0).max(total_w));
-                        // 固定表头
+                        // 固定表头（首列含三态全选复选框）
                         egui::Frame::none()
                             .fill(p.table_head_bg)
                             .inner_margin(Margin::symmetric(SPACE_2, SPACE_2))
                             .show(ui, |ui| {
                                 ui.horizontal_top(|ui| {
                                     ui.spacing_mut().item_spacing.x = col_gap;
-                                    for (w, header) in widths.into_iter().zip(&headers) {
-                                        cell(ui, w, 18.0, |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(header)
-                                                        .size(FONT_META)
-                                                        .strong()
-                                                        .color(p.text_secondary),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
+                                    for (col_idx, (w, header)) in
+                                        widths.into_iter().zip(&headers).enumerate()
+                                    {
+                                        cell(ui, w, 20.0, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = SPACE_2;
+                                                if col_idx == 0
+                                                    && can_select_reprobe
+                                                    && !visible_selectable_ids.is_empty()
+                                                    && render_checkbox(
+                                                        ui,
+                                                        p,
+                                                        visible_check_state,
+                                                        true,
+                                                    )
+                                                    .on_hover_text(translate(
+                                                        locale,
+                                                        "gui.matrix.reprobe_header_hint",
+                                                        &[],
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::ToggleReprobeVisible(
+                                                        visible_selectable_ids.clone(),
+                                                    ));
+                                                }
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(header)
+                                                            .size(FONT_META)
+                                                            .strong()
+                                                            .color(p.text_secondary),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                                );
+                                            });
                                         });
                                     }
                                 });
@@ -2182,8 +2595,12 @@ pub fn render(
                             ui.push_id(&r.target, |ui| {
                                 let is_selected =
                                     selected_target_id.as_deref() == Some(r.target.as_str());
+                                let is_checked = can_select_reprobe
+                                    && state.reprobe_selection.contains(&r.target);
                                 let stripe_color = if is_selected {
                                     Some(p.accent)
+                                } else if is_checked {
+                                    Some(p.accent.gamma_multiply(0.8))
                                 } else {
                                     match r.state {
                                         State::Blocked | State::LocalPathError => Some(p.danger_fg),
@@ -2197,6 +2614,8 @@ pub fn render(
                                 };
                                 let row_bg = if is_selected {
                                     p.accent_soft
+                                } else if is_checked {
+                                    p.accent_soft.gamma_multiply(0.48)
                                 } else if idx % 2 == 1 {
                                     p.table_even_bg
                                 } else {
@@ -2211,23 +2630,16 @@ pub fn render(
                                         ui.horizontal_top(|ui| {
                                             ui.spacing_mut().item_spacing.x = col_gap;
                                             let content_h = (row_h - v_pad * 2.0).max(32.0);
-                                            // 列 1：服务名称 + 分组次行 + 资格/用户导入徽章
+                                            // 列 1：复选框 + 服务名称 + 分组次行 + 资格/用户导入徽章
                                             cell(ui, widths[0], content_h, |ui| {
-                                                // beta2：勾选框与服务名同行，避免挤占下一行。
                                                 ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = SPACE_1;
-                                                    let checked =
-                                                        state.reprobe_selection.contains(&r.target);
-                                                    let mark = if checked { "✓" } else { "□" };
-                                                    if ui
-                                                        .button(
-                                                            RichText::new(mark)
-                                                                .size(FONT_BODY)
-                                                                .color(if checked {
-                                                                    p.accent
-                                                                } else {
-                                                                    p.text_muted
-                                                                }),
+                                                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                                                    if can_select_reprobe
+                                                        && render_checkbox(
+                                                            ui,
+                                                            p,
+                                                            CheckState::from_bool(is_checked),
+                                                            true,
                                                         )
                                                         .on_hover_text(translate(
                                                             locale,
@@ -2236,17 +2648,28 @@ pub fn render(
                                                         ))
                                                         .clicked()
                                                     {
-                                                        toggled_reprobe = Some(r.target.clone());
+                                                        actions.push(
+                                                            UiAction::ToggleReprobeSelection(
+                                                                r.target.clone(),
+                                                            ),
+                                                        );
                                                     }
-                                                    let lbl_resp = ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(service_name(&r.target))
+                                                    let lbl_resp = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                RichText::new(service_name(
+                                                                    &r.target,
+                                                                ))
                                                                 .size(FONT_BODY)
                                                                 .strong()
                                                                 .color(p.text_primary),
+                                                            )
+                                                            .truncate()
+                                                            .sense(Sense::click()),
                                                         )
-                                                        .sense(Sense::click()),
-                                                    );
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
                                                     if lbl_resp.clicked() {
                                                         actions.push(UiAction::SelectTarget(
                                                             r.target.clone(),
@@ -2336,7 +2759,15 @@ pub fn render(
                                             });
                                             // 列 5：操作
                                             cell(ui, widths[4], content_h, |ui| {
-                                                operations(ui, r, p, locale, actions);
+                                                operations(
+                                                    ui,
+                                                    r,
+                                                    p,
+                                                    locale,
+                                                    can_select_reprobe,
+                                                    can_launch_reprobe,
+                                                    actions,
+                                                );
                                             });
                                         });
                                         destination_row(ui, r, locale, show_tech, show_ip, p);
@@ -2370,12 +2801,16 @@ pub fn render(
                             });
                         }
 
-                        // 已跳过条目行
+                        // 已跳过条目行（非 fixture 同样支持勾选加入重测与快捷单项重测）
                         for (s_idx, (tid, rsn)) in skipped_rows.iter().enumerate() {
                             ui.push_id(("skip_row", *tid), |ui| {
                                 let is_selected = selected_target_id.as_deref() == Some(*tid);
+                                let is_checked =
+                                    can_select_reprobe && state.reprobe_selection.contains(*tid);
                                 let row_bg = if is_selected {
                                     p.accent_soft
+                                } else if is_checked {
+                                    p.accent_soft.gamma_multiply(0.48)
                                 } else if s_idx % 2 == 1 {
                                     p.table_even_bg
                                 } else {
@@ -2390,22 +2825,49 @@ pub fn render(
                                             ui.spacing_mut().item_spacing.x = col_gap;
                                             let content_h = (row_h - v_pad * 2.0).max(28.0);
                                             cell(ui, widths[0], content_h, |ui| {
-                                                if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            RichText::new(service_name(tid))
-                                                                .size(FONT_BODY)
-                                                                .strong()
-                                                                .color(p.text_primary),
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                                                    if can_select_reprobe
+                                                        && render_checkbox(
+                                                            ui,
+                                                            p,
+                                                            CheckState::from_bool(is_checked),
+                                                            true,
                                                         )
-                                                        .frame(false),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(UiAction::SelectTarget(
-                                                        (*tid).to_string(),
-                                                    ));
-                                                }
+                                                        .on_hover_text(translate(
+                                                            locale,
+                                                            "gui.matrix.reprobe_toggle_hint",
+                                                            &[],
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        actions.push(
+                                                            UiAction::ToggleReprobeSelection(
+                                                                (*tid).to_string(),
+                                                            ),
+                                                        );
+                                                    }
+                                                    if ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                RichText::new(service_name(tid))
+                                                                    .size(FONT_BODY)
+                                                                    .strong()
+                                                                    .color(p.text_primary),
+                                                            )
+                                                            .truncate()
+                                                            .sense(Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(UiAction::SelectTarget(
+                                                            (*tid).to_string(),
+                                                        ));
+                                                    }
+                                                });
                                                 ui.label(
                                                     RichText::new(&grp_label)
                                                         .size(FONT_META)
@@ -2448,18 +2910,56 @@ pub fn render(
                                                 );
                                             });
                                             cell(ui, widths[4], content_h, |ui| {
-                                                if ui
-                                                    .link(translate(
-                                                        locale,
-                                                        "gui.matrix.evidence_detail",
-                                                        &[],
-                                                    ))
-                                                    .clicked()
-                                                {
-                                                    actions.push(UiAction::SelectTarget(
-                                                        (*tid).to_string(),
-                                                    ));
-                                                }
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                                                    if can_select_reprobe {
+                                                        let rep_btn = ui.add_enabled(
+                                                            can_launch_reprobe,
+                                                            egui::Button::new(
+                                                                RichText::new(translate(
+                                                                    locale,
+                                                                    "gui.matrix.reprobe_one",
+                                                                    &[],
+                                                                ))
+                                                                .size(FONT_META)
+                                                                .color(if can_launch_reprobe {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.text_muted
+                                                                }),
+                                                            )
+                                                            .fill(p.card)
+                                                            .stroke(Stroke::new(
+                                                                1.0_f32,
+                                                                if can_launch_reprobe {
+                                                                    p.accent.gamma_multiply(0.5)
+                                                                } else {
+                                                                    p.border_subtle
+                                                                },
+                                                            ))
+                                                            .rounding(Rounding::same(RADIUS_SM)),
+                                                        );
+                                                        if rep_btn.clicked() {
+                                                            actions.push(
+                                                                UiAction::RunSingleReprobe(
+                                                                    (*tid).to_string(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                    if ui
+                                                        .link(translate(
+                                                            locale,
+                                                            "gui.matrix.evidence_detail",
+                                                            &[],
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        actions.push(UiAction::SelectTarget(
+                                                            (*tid).to_string(),
+                                                        ));
+                                                    }
+                                                });
                                             });
                                         });
                                     });
@@ -2471,6 +2971,21 @@ pub fn render(
                                     ],
                                     Stroke::new(1.0_f32, p.border_subtle),
                                 );
+                                if is_selected || is_checked {
+                                    let bar = Rect::from_min_max(
+                                        pos2(rect.left() + 1.0, rect.top() + 4.0),
+                                        pos2(rect.left() + 4.0, rect.bottom() - 4.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        bar,
+                                        Rounding::same(1.5),
+                                        if is_selected {
+                                            p.accent
+                                        } else {
+                                            p.accent.gamma_multiply(0.8)
+                                        },
+                                    );
+                                }
                             });
                         }
                     });
@@ -2478,9 +2993,6 @@ pub fn render(
 
         if let Some(id) = toggled_elig {
             state.toggle_eligibility_expanded(&id);
-        }
-        if let Some(id) = toggled_reprobe {
-            state.toggle_reprobe(&id);
         }
     });
 }

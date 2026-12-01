@@ -51,8 +51,14 @@ pub enum UiAction {
         target_ids: Vec<String>,
     },
     RunSingleReprobe(String),
-    /// beta2：在详情页把目标加入/移出「重测选中」集合（不自动发包）。
+    /// beta2：用户主动发起重测（单选或多选共用同一预检与去重执行链路，新 run_id 不覆盖历史）。
+    RunReprobeTargets(Vec<String>),
+    /// beta2：在结果页/详情页把目标加入/移出「重测选中」集合（不自动发包）。
     ToggleReprobeSelection(String),
+    /// beta2：按当前可见目标执行三态全选/反选切换。
+    ToggleReprobeVisible(Vec<String>),
+    /// beta2：将重测选中集合替换为指定目标（如仅选异常项/仅保留当前可见）。
+    SetReprobeSelection(Vec<String>),
     /// beta2：清空结果页的重测勾选集合。
     ClearReprobeSelection,
     RunFixture(String),

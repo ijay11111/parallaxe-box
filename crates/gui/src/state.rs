@@ -310,6 +310,61 @@ impl AppState {
         }
     }
 
+    /// 批量勾选或取消勾选一组目标（如当前筛选可见项）。
+    pub fn set_reprobe_many(&mut self, ids: &[String], selected: bool) {
+        if selected {
+            for id in ids {
+                self.reprobe_selection.insert(id.clone());
+            }
+        } else {
+            for id in ids {
+                self.reprobe_selection.remove(id);
+            }
+        }
+    }
+
+    /// 三态全选切换（F1 同源语义）：
+    /// - 当前可见项为空选或部分选中时 → 全选当前可见项；
+    /// - 当前可见项已全部选中时 → 取消勾选当前可见项（不影响其他筛选外的已有勾选）。
+    pub fn toggle_reprobe_visible(&mut self, visible_ids: &[String]) {
+        if visible_ids.is_empty() {
+            return;
+        }
+        let all_selected = visible_ids
+            .iter()
+            .all(|id| self.reprobe_selection.contains(id));
+        self.set_reprobe_many(visible_ids, !all_selected);
+    }
+
+    /// 替换为指定目标集合（如「仅勾选异常项」「仅保留当前可见」）。
+    pub fn replace_reprobe_selection(&mut self, ids: &[String]) {
+        self.reprobe_selection.clear();
+        for id in ids {
+            self.reprobe_selection.insert(id.clone());
+        }
+    }
+
+    /// 按有效目录/运行范围裁剪失效目标 ID，防止已删除导入目标残留。
+    pub fn prune_reprobe_selection<F>(&mut self, mut keep: F) -> usize
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let before = self.reprobe_selection.len();
+        self.reprobe_selection.retain(|id| keep(id));
+        before.saturating_sub(self.reprobe_selection.len())
+    }
+
+    /// 统计当前重测选集与当前可见行的交集：`(总数, 可见已选, 筛选外已选)`。
+    pub fn reprobe_selection_counts(&self, visible_ids: &[String]) -> (usize, usize, usize) {
+        let total = self.reprobe_selection.len();
+        let visible_selected = visible_ids
+            .iter()
+            .filter(|id| self.reprobe_selection.contains(*id))
+            .count();
+        let hidden_selected = total.saturating_sub(visible_selected);
+        (total, visible_selected, hidden_selected)
+    }
+
     /// 当前勾选的重测目标（稳定排序，供执行端使用）。
     pub fn reprobe_targets(&self) -> Vec<String> {
         self.reprobe_selection.iter().cloned().collect()

@@ -9,6 +9,7 @@ use parallaxe_core::runtime::{run_check, CheckOptions};
 use parallaxe_core::targets::Registry;
 use parallaxe_gui::commands::{CommandBus, ExportFormat, GuiCommand, WorkerMessage};
 use parallaxe_gui::state::{AppState, ServiceFilterBucket};
+use parallaxe_gui::theme::CheckState;
 use parallaxe_gui::views::check_panel::{active_scope_run_action, ScopeMode};
 use parallaxe_gui::views::timeline_view::sync_export_path_extension;
 use parallaxe_gui::views::UiAction;
@@ -140,4 +141,64 @@ fn reprobe_selection_toggles_multiple_targets_and_is_stable_sorted() {
     state.reprobe_selection.clear();
     assert!(state.reprobe_targets().is_empty());
     assert_eq!(state.run_order.len(), 1, "清空勾选不得影响历史运行");
+}
+
+#[test]
+fn reprobe_visible_tristate_and_hidden_filter_preservation() {
+    let mut state = AppState::default();
+    let visible = vec!["google.books".to_string(), "google.gemini".to_string()];
+
+    // 空选 -> 点击全选当前：选中所有可见项
+    assert_eq!(
+        CheckState::from_counts(0, visible.len()),
+        CheckState::Unchecked
+    );
+    assert_eq!(CheckState::from_counts(0, 0), CheckState::Unchecked);
+    state.toggle_reprobe_visible(&visible);
+    assert_eq!(
+        state.reprobe_targets(),
+        vec!["google.books", "google.gemini"]
+    );
+    assert_eq!(state.reprobe_selection_counts(&visible), (2, 2, 0));
+    assert_eq!(
+        CheckState::from_counts(2, visible.len()),
+        CheckState::Checked
+    );
+
+    // 新增一个在当前筛选之外的已选项
+    state.toggle_reprobe("google.search");
+    assert_eq!(state.reprobe_selection_counts(&visible), (3, 2, 1));
+
+    // 当可见项已全选时，再次点击全选当前：仅取消可见项，绝不误删筛选外的已选项
+    state.toggle_reprobe_visible(&visible);
+    assert_eq!(state.reprobe_targets(), vec!["google.search"]);
+    assert_eq!(state.reprobe_selection_counts(&visible), (1, 0, 1));
+
+    // 部分选中（1/2 可见）：点击全选当前 -> 补齐剩余可见项
+    state.toggle_reprobe("google.books");
+    assert_eq!(state.reprobe_selection_counts(&visible), (2, 1, 1));
+    assert_eq!(
+        CheckState::from_counts(1, visible.len()),
+        CheckState::Indeterminate
+    );
+    state.toggle_reprobe_visible(&visible);
+    assert_eq!(
+        state.reprobe_targets(),
+        vec!["google.books", "google.gemini", "google.search"]
+    );
+
+    // 「仅保留当前」替换选集为可见已选项
+    state.replace_reprobe_selection(&["google.books".to_string()]);
+    assert_eq!(state.reprobe_targets(), vec!["google.books"]);
+
+    // 失效目标清理（例如用户删除自定义导入目标后）
+    state.set_reprobe_many(
+        &[
+            "google.books".to_string(),
+            "user.deleted.target".to_string(),
+        ],
+        true,
+    );
+    state.prune_reprobe_selection(|id| id != "user.deleted.target");
+    assert_eq!(state.reprobe_targets(), vec!["google.books"]);
 }
