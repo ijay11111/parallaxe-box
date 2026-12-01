@@ -796,6 +796,7 @@ async fn run_check(registry: &Registry, args: CheckArgs) -> ExitCode {
             Ok(transport) => Some(std::sync::Arc::new(
                 transport
                     .with_routes(prep.routes)
+                    .with_url_routes(prep.url_routes)
                     .with_address_context(book, expected_peer_country),
             )
                 as std::sync::Arc<dyn parallaxe_core::probe::Transport>),
@@ -1384,28 +1385,18 @@ fn run_guard_export(
         }
     };
 
-    // 落盘：只写静态文件；任何一步失败都删除本次已写文件，不留半成品。
+    // beta2 D2：事务式批量落盘（先写独占临时文件 + 备份原文件，失败自动回滚，绝不删除原有用户文件）。
     if std::fs::create_dir_all(out).is_err() {
         emit!(writeln, stderr, "错误：无法创建输出目录 {}", out.display());
         return ExitCode::from(1);
     }
-    let mut written: Vec<PathBuf> = Vec::new();
-    for artifact in &bundle.artifacts {
-        let path = out.join(&artifact.name);
-        if std::fs::write(&path, &artifact.content).is_err() {
-            for created in &written {
-                let _ = std::fs::remove_file(created);
-            }
-            emit!(
-                writeln,
-                stderr,
-                "错误：写入 {} 失败，已回滚本次导出",
-                path.display()
-            );
+    let written = match guard_export::write_bundle_atomic(out, &bundle) {
+        Ok(paths) => paths,
+        Err(message) => {
+            emit!(writeln, stderr, "错误：{message}（原有文件已保持完好）");
             return ExitCode::from(1);
         }
-        written.push(path);
-    }
+    };
 
     if json {
         let mut document = serde_json::to_value(&bundle).unwrap_or(serde_json::Value::Null);

@@ -60,6 +60,7 @@ impl Transport for Replay {
                 request_count: 1,
                 error: None,
                 observed_family: None,
+                redirect_hops: Vec::new(),
             }
         })
     }

@@ -78,9 +78,11 @@ pub struct NetworkPrep {
     pub default_proxy: Option<String>,
     /// 每个 host 的路径（`Some(proxy)` 表示经代理，`None` 表示直连）。
     pub routes: HashMap<String, Option<String>>,
+    /// beta2 B3：按精确目标 URL 的分流结果（优先于 `routes`，覆盖同主机不同路径）。
+    pub url_routes: HashMap<String, Option<String>>,
     /// 写入 `path.proxy_mode` 的值：`DIRECT_SELECTED` / `PROXY_SELECTED` / `HTTP` / `PAC` 等。
     pub path_label: String,
-    /// 探测摘要，写入 `path.reason`，供 UI/报告解释。
+    /// 探测摘要，写入 `path.reason`，供 UI/报告解释（已脱敏，不含原始代理端点或 PAC URL）。
     pub note: String,
     /// 候选端口与响应情况。
     pub candidates: Vec<ProxyCandidate>,
@@ -261,6 +263,7 @@ fn empty_prep(label: &str, note: String) -> NetworkPrep {
     NetworkPrep {
         default_proxy: None,
         routes: HashMap::new(),
+        url_routes: HashMap::new(),
         path_label: label.to_string(),
         note,
         candidates: Vec::new(),
@@ -277,12 +280,38 @@ pub async fn prepare(
     pac_url: Option<&str>,
     hosts: &[String],
 ) -> Result<NetworkPrep, ConfigError> {
+    let targets: Vec<(String, String)> = hosts
+        .iter()
+        .map(|host| (host.clone(), format!("https://{host}/")))
+        .collect();
+    prepare_for_urls(mode, explicit_proxy, pac_url, &targets).await
+}
+
+/// beta2 B3：按计划中的精确 `(host, url)` 列表准备网络路径。
+///
+/// - PAC 按精确 URL 求值，同主机不同路径互不覆盖；
+/// - PAC 下载失败、返回 SOCKS 或返回非法/含凭据代理地址时显式返回错误，不静默回退直连或 Auto；
+/// - 所有 `note` 字段统一脱敏（D3），不写入原始代理地址或 PAC URL。
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn prepare_for_urls(
+    mode: ProxyMode,
+    explicit_proxy: Option<&str>,
+    pac_url: Option<&str>,
+    targets: &[(String, String)],
+) -> Result<NetworkPrep, ConfigError> {
     let mode = if mode == ProxyMode::Auto && explicit_proxy.is_some() {
         // 向后兼容：旧 `--proxy` 等价于显式 HTTP 代理。
         ProxyMode::Http
     } else {
         mode
     };
+    let mut unique_hosts: Vec<String> = Vec::new();
+    for (host, _) in targets {
+        let lower = host.to_ascii_lowercase();
+        if !unique_hosts.contains(&lower) {
+            unique_hosts.push(lower);
+        }
+    }
     match mode {
         ProxyMode::None => Ok(direct_prep("用户选择不代理（强制直连）")),
         ProxyMode::Socks => Err(ConfigError::field(
@@ -295,14 +324,17 @@ pub async fn prepare(
             })?;
             let uri = normalize_proxy_uri(raw)?;
             let mut routes = HashMap::new();
-            for host in hosts {
+            let mut url_routes = HashMap::new();
+            for (host, exact_url) in targets {
                 routes.insert(host.to_ascii_lowercase(), Some(uri.clone()));
+                url_routes.insert(exact_url.clone(), Some(uri.clone()));
             }
             Ok(NetworkPrep {
-                default_proxy: Some(uri.clone()),
+                default_proxy: Some(uri),
                 routes,
+                url_routes,
                 path_label: "HTTP".to_string(),
-                note: format!("用户指定 HTTP 代理 {uri}（远端可达性不在本机验证）"),
+                note: "用户指定 HTTP 代理（已脱敏，远端可达性不在本机验证）".to_string(),
                 candidates: Vec::new(),
             })
         }
@@ -313,64 +345,62 @@ pub async fn prepare(
                     "PAC 模式需要 --pac-url http(s)://…/proxy.pac",
                 )
             })?;
-            match fetch_pac(url).await {
-                Ok(script) => {
-                    let mut routes = HashMap::new();
-                    let mut via_proxy = 0usize;
-                    let mut direct = 0usize;
-                    let mut socks = 0usize;
-                    let mut default_proxy = None;
-                    for host in hosts {
-                        let url_for_host = format!("https://{host}/");
-                        let decision = evaluate_pac(&script, &url_for_host, host);
-                        let key = host.to_ascii_lowercase();
-                        match decision {
-                            PacDecision::Direct => {
-                                direct += 1;
-                                routes.insert(key, None);
-                            }
-                            PacDecision::Proxy(proxy) => {
-                                via_proxy += 1;
-                                if default_proxy.is_none() {
-                                    default_proxy = Some(proxy.clone());
-                                }
-                                routes.insert(key, Some(proxy));
-                            }
-                            PacDecision::Socks(proxy) => {
-                                socks += 1;
-                                routes.insert(key, None);
-                                default_proxy.get_or_insert(proxy);
-                            }
-                        }
+            let script = fetch_pac(url).await.map_err(|error| {
+                ConfigError::field(
+                    "--pac-url",
+                    format!("PAC 获取失败（{error}）；已停止执行，不会静默改走直连或自动探测"),
+                )
+            })?;
+            let mut routes = HashMap::new();
+            let mut url_routes = HashMap::new();
+            let mut via_proxy = 0usize;
+            let mut direct = 0usize;
+            let mut default_proxy = None;
+            for (host, exact_url) in targets {
+                let decision = evaluate_pac(&script, exact_url, host);
+                let key = host.to_ascii_lowercase();
+                match decision {
+                    PacDecision::Direct => {
+                        direct += 1;
+                        url_routes.insert(exact_url.clone(), None);
+                        routes.entry(key).or_insert(None);
                     }
-                    let mut note = format!(
-                        "PAC {url}：按 FindProxyForURL 分流，{} 项经代理 / {} 项直连",
-                        via_proxy, direct
-                    );
-                    if socks > 0 {
-                        note.push_str(&format!(
-                            "；{socks} 项返回 SOCKS（当前构建不支持，已回退直连）"
+                    PacDecision::Proxy(raw_proxy) => {
+                        let validated = normalize_proxy_uri(&raw_proxy).map_err(|_| {
+                            ConfigError::field(
+                                "--pac-url",
+                                "PAC 返回无效或含凭据的代理地址；已停止执行",
+                            )
+                        })?;
+                        via_proxy += 1;
+                        if default_proxy.is_none() {
+                            default_proxy = Some(validated.clone());
+                        }
+                        url_routes.insert(exact_url.clone(), Some(validated.clone()));
+                        routes.insert(key, Some(validated));
+                    }
+                    PacDecision::Socks(_) => {
+                        return Err(ConfigError::field(
+                            "--pac-url",
+                            "PAC 返回 SOCKS 代理，当前构建不支持 SOCKS 传输；已停止执行，不会静默改走直连",
                         ));
                     }
-                    note.push_str("；PAC 仅使用最小语法子集，未覆盖的调用不猜测");
-                    Ok(NetworkPrep {
-                        default_proxy,
-                        routes,
-                        path_label: "PAC".to_string(),
-                        note,
-                        candidates: Vec::new(),
-                    })
-                }
-                Err(error) => {
-                    // 明确回退，不静默：报告与 UI 都能看到原因。
-                    let mut prep = auto_prepare(hosts).await;
-                    prep.path_label = "PAC".to_string();
-                    prep.note = format!("PAC 获取失败（{error}），已回退自动选择；{}", prep.note);
-                    Ok(prep)
                 }
             }
+            let note = format!(
+                "PAC 分流（已脱敏）：{} 项经代理 / {} 项直连；PAC 仅使用最小语法子集，未覆盖的调用不猜测",
+                via_proxy, direct
+            );
+            Ok(NetworkPrep {
+                default_proxy,
+                routes,
+                url_routes,
+                path_label: "PAC".to_string(),
+                note,
+                candidates: Vec::new(),
+            })
         }
-        ProxyMode::Auto => Ok(auto_prepare(hosts).await),
+        ProxyMode::Auto => Ok(auto_prepare(&unique_hosts).await),
     }
 }
 
@@ -388,11 +418,26 @@ pub async fn prepare(
     ))
 }
 
+/// wasm 端精确 URL 准备占位。
+#[cfg(target_arch = "wasm32")]
+pub async fn prepare_for_urls(
+    _mode: ProxyMode,
+    _explicit_proxy: Option<&str>,
+    _pac_url: Option<&str>,
+    _targets: &[(String, String)],
+) -> Result<NetworkPrep, ConfigError> {
+    Ok(empty_prep(
+        "DIRECT_SELECTED",
+        "wasm 端不支持本机代理探测：本次直连".to_string(),
+    ))
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn direct_prep(note: &str) -> NetworkPrep {
     NetworkPrep {
         default_proxy: None,
         routes: HashMap::new(),
+        url_routes: HashMap::new(),
         path_label: "DIRECT_SELECTED".to_string(),
         note: note.to_string(),
         candidates: Vec::new(),
@@ -422,16 +467,10 @@ pub async fn auto_prepare_with(
         .filter(|candidate| candidate.port_open)
         .map(|candidate| candidate.uri.clone())
         .collect();
-    let open_summary = if open.is_empty() {
-        "无端口响应".to_string()
-    } else {
-        open.join(", ")
-    };
     if open.is_empty() {
         let mut prep = direct_prep(&format!(
-            "自动：探测 {} 个候选，{}；未发现可用代理 → 直连",
+            "自动：探测 {} 个候选，无端口响应；未发现可用代理 → 直连",
             candidates.len(),
-            open_summary
         ));
         prep.candidates = candidates;
         return prep;
@@ -451,8 +490,8 @@ pub async fn auto_prepare_with(
     }
     let Some(selected) = selected else {
         let mut prep = direct_prep(&format!(
-            "自动：端口响应 [{}]，但均无法建立到 {} 的 CONNECT 通道 → 直连",
-            open_summary, probe_host
+            "自动：{} 个候选端口响应，但均无法建立 CONNECT 通道 → 直连",
+            open.len(),
         ));
         prep.candidates = candidates;
         return prep;
@@ -486,9 +525,9 @@ pub async fn auto_prepare_with(
         "PROXY_SELECTED"
     };
     let mut note = format!(
-        "自动：探测 {} 个候选，端口响应 [{}]，选中 {selected}；{via_proxy} 个域名经代理",
+        "自动：探测 {} 个候选（{} 个端口响应），已选中本地代理（已脱敏）；{via_proxy} 个域名经代理",
         candidates.len(),
-        open_summary
+        open.len(),
     );
     if proxy_failed > 0 {
         note.push_str(&format!(
@@ -499,6 +538,7 @@ pub async fn auto_prepare_with(
     NetworkPrep {
         default_proxy: (via_proxy > 0).then_some(selected),
         routes,
+        url_routes: HashMap::new(),
         path_label: label.to_string(),
         note,
         candidates,
@@ -586,7 +626,8 @@ pub async fn fetch_pac(url: &str) -> Result<String, String> {
     }
     let client = reqwest::Client::builder()
         .no_proxy()
-        .redirect(reqwest::redirect::Policy::limited(3))
+        // beta2 B3：PAC 下载禁止跟随重定向，防止跳转到非预期地址或内网。
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(5))
         .user_agent("Parallaxe-Research/0 (pac-read-only)")
         .build()
@@ -597,6 +638,12 @@ pub async fn fetch_pac(url: &str) -> Result<String, String> {
         .send()
         .await
         .map_err(|_| "PAC 获取超时或失败".to_string())?;
+    if response.status().is_redirection() {
+        return Err(format!(
+            "PAC 不允许重定向（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
     if !response.status().is_success() {
         return Err(format!("PAC 返回 HTTP {}", response.status().as_u16()));
     }

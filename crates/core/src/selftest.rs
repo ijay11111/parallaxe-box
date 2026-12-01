@@ -136,6 +136,7 @@ fn fixture_result(
         request_count: case.expected_request_count,
         error: None,
         observed_family: case.sample.observed_family,
+        redirect_hops: case.sample.redirect_hops.clone(),
     };
     Ok(verdict::decide(VerdictInput {
         registry,
@@ -304,6 +305,7 @@ fn enabled_stale_check(registry: &Registry) -> SelftestCase {
             request_count: 1,
             error: None,
             observed_family: Some(ObservedFamily::V4),
+            redirect_hops: Vec::new(),
         };
         let result = verdict::decide(VerdictInput {
             registry,
@@ -397,6 +399,7 @@ fn synthetic_result(target: &str, state: State) -> ResultRecord {
         transport: TransportLayerResult {
             attempts: Vec::new(),
             path_diagnostic: Some(PathDiagnostic::System.as_str().to_string()),
+            redirect_hops: Vec::new(),
         },
         service_observed: ServiceObserved {
             surface: "selftest".to_string(),

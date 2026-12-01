@@ -424,8 +424,11 @@ async fn worker_loop(
                 show_ip,
             } => {
                 let now_str = parallaxe_core::state::format_time(time::OffsetDateTime::now_utc());
+                // beta2 C5：即使存在历史报告，也只对本次显式选中的 target_ids 建行并做 DNS 解析。
                 let mut report = match source_report {
-                    Some(rep) => linkcheck::analyze_with_ip(&registry, &rep, now_str, show_ip),
+                    Some(rep) => {
+                        linkcheck::analyze_scoped(&registry, &rep, &target_ids, now_str, show_ip)
+                    }
                     None => linkcheck::analyze_selection(&registry, &target_ids, now_str),
                 };
                 match linkcheck::probe_resolver(&registry, &mut report, show_ip, 2_500).await {
@@ -528,10 +531,14 @@ async fn worker_loop(
                     options.proxy_path = Some(prep.path_label);
                     options.proxy_note = Some(prep.note);
                     match HttpTransport::new(prep.default_proxy, None) {
-                        Ok(t) => Some(Arc::new(t.with_routes(prep.routes).with_address_context(
-                            address_context.0.clone(),
-                            address_context.1.clone(),
-                        )) as Arc<dyn Transport>),
+                        Ok(t) => Some(Arc::new(
+                            t.with_routes(prep.routes)
+                                .with_url_routes(prep.url_routes)
+                                .with_address_context(
+                                    address_context.0.clone(),
+                                    address_context.1.clone(),
+                                ),
+                        ) as Arc<dyn Transport>),
                         Err(err) => {
                             registry.revoke_session_grant_for_run(&run_id);
                             send(WorkerMessage::CommandError(err));
@@ -772,6 +779,7 @@ pub async fn build_offline_scenario_events(
                 complete: true,
                 truncated: false,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             };
             let eval = signals::evaluate(
                 registry,
@@ -801,6 +809,7 @@ pub async fn build_offline_scenario_events(
                 request_count: 1,
                 error: None,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             };
             let gemini_result = verdict::decide(VerdictInput {
                 registry,
@@ -845,6 +854,7 @@ pub async fn build_offline_scenario_events(
                         request_sent: true,
                     }],
                     path_diagnostic: Some(PathDiagnostic::System.as_str().to_string()),
+                    redirect_hops: Vec::new(),
                 },
                 service_observed: ServiceObserved {
                     surface: books.raw.surface.clone(),
@@ -935,6 +945,7 @@ pub async fn build_offline_scenario_events(
                 complete: true,
                 truncated: false,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             };
             let eval = signals::evaluate(
                 registry,
@@ -964,6 +975,7 @@ pub async fn build_offline_scenario_events(
                 request_count: 1,
                 error: None,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             };
             let result = verdict::decide(VerdictInput {
                 registry,
@@ -1038,6 +1050,7 @@ pub async fn build_offline_scenario_events(
                 complete: true,
                 truncated: false,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             };
             let eval = signals::evaluate(registry, gemini, &sample, &path.path_id, &now_str, true);
             let outcome = FetchOutcome {
@@ -1060,6 +1073,7 @@ pub async fn build_offline_scenario_events(
                 request_count: 1,
                 error: None,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             };
             let gemini_result = verdict::decide(VerdictInput {
                 registry,
@@ -1148,6 +1162,7 @@ pub async fn build_offline_scenario_events(
                         request_sent: true,
                     }],
                     path_diagnostic: Some(PathDiagnostic::System.as_str().to_string()),
+                    redirect_hops: Vec::new(),
                 },
                 service_observed: ServiceObserved {
                     surface: books.raw.surface.clone(),
@@ -1287,6 +1302,7 @@ pub async fn build_offline_scenario_events(
                     complete: true,
                     truncated: false,
                     observed_family,
+                    redirect_hops: Vec::new(),
                 };
                 let eval =
                     signals::evaluate(registry, target, &sample, &path.path_id, &now_str, true);
@@ -1302,6 +1318,7 @@ pub async fn build_offline_scenario_events(
                     request_count: 1,
                     error: None,
                     observed_family,
+                    redirect_hops: Vec::new(),
                 };
                 verdict::decide(VerdictInput {
                     registry,

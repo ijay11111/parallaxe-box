@@ -73,6 +73,11 @@ impl Settings {
     }
 }
 
+/// beta2 E2：设置日志达到 1 MiB（远低于 8 MiB 硬上限）时在独占锁内自动压缩为单条最新校验快照。
+pub const COMPACT_THRESHOLD_BYTES: usize = 1024 * 1024;
+/// 设置日志硬上限（8 MiB）。
+pub const MAX_SETTINGS_LOG_BYTES: usize = 8 * 1024 * 1024;
+
 // Complete records survive interrupted writes. The lock covers read-modify-write.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn update<F>(path: &std::path::Path, change: F) -> Result<Settings, String>
@@ -95,10 +100,10 @@ where
     let result = (|| {
         let mut bytes = Vec::new();
         std::io::Read::by_ref(&mut file)
-            .take(8 * 1024 * 1024 + 1)
+            .take(MAX_SETTINGS_LOG_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| e.to_string())?;
-        if bytes.len() > 8 * 1024 * 1024 {
+        if bytes.len() > MAX_SETTINGS_LOG_BYTES {
             return Err("settings log too large".into());
         }
         if !bytes.is_empty() && !bytes.ends_with(b"\n") {
@@ -109,13 +114,32 @@ where
         settings.validate()?;
         let mut record = serde_json::to_vec(&settings).map_err(|e| e.to_string())?;
         record.push(b'\n');
-        if bytes.len() + record.len() > 8 * 1024 * 1024 {
-            return Err("settings log too large".into());
+        if record.len() > MAX_SETTINGS_LOG_BYTES {
+            return Err("settings record too large".into());
         }
-        file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-        file.write_all(&record)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
+        // beta2 E2：在触及 8 MiB 上限前自动压缩为单条最新完整快照，防止长期交互拖动写满日志。
+        if bytes.len() + record.len() >= COMPACT_THRESHOLD_BYTES {
+            let bak = path.with_extension("jsonl.bak");
+            if let Ok(mut bf) = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&bak)
+            {
+                let _ = bf.write_all(&record).and_then(|_| bf.sync_all());
+            }
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            file.write_all(&record)
+                .and_then(|_| file.set_len(record.len() as u64))
+                .and_then(|_| file.sync_all())
+                .map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&bak);
+        } else {
+            file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+            file.write_all(&record)
+                .and_then(|_| file.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
         wrote = true;
         Ok(settings)
     })();

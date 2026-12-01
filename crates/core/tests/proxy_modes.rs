@@ -64,6 +64,7 @@ impl Transport for AlwaysOk {
                 request_count: 1,
                 error: None,
                 observed_family: Some(parallaxe_core::ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             }
         })
     }
@@ -260,18 +261,17 @@ async fn explicit_modes_build_expected_routes() {
 }
 
 #[tokio::test]
-async fn pac_fetch_failure_notes_fallback_and_stays_local() {
-    // 回环死端口：PAC 获取失败 → 回退自动；host 用回环地址避免任何外网请求。
-    let prep = prepare(
+async fn pac_fetch_failure_rejects_without_silent_fallback() {
+    // beta2 B3：回环死端口 PAC 获取失败 → 显式报错停止，不静默回退自动选择或直连。
+    let err = prepare(
         ProxyMode::Pac,
         None,
         Some("http://127.0.0.1:1/proxy.pac"),
         &["127.0.0.1".to_string()],
     )
     .await
-    .expect("pac fallback");
-    assert_eq!(prep.path_label, "PAC");
-    assert!(prep.note.contains("PAC 获取失败"), "{}", prep.note);
+    .expect_err("PAC 获取失败必须显式拒绝，不得静默降级");
+    assert!(err.to_string().contains("PAC 获取失败"), "{err}");
 }
 
 #[test]

@@ -37,6 +37,9 @@ const SAMPLE_HEAVY_MANIFEST: &str =
     include_str!("../../../plugins/samples/heavy-report-guide/manifest.json");
 
 #[wasm_bindgen(inline_js = r#"
+export function parallaxe_now_unix_secs() {
+  return Math.floor(Date.now() / 1000);
+}
 export async function parallaxe_save_text_file(suggestedName, content) {
   if (typeof window === 'undefined' || typeof window.showSaveFilePicker !== 'function') {
     return 'unsupported';
@@ -56,8 +59,16 @@ export async function parallaxe_save_text_file(suggestedName, content) {
 }
 "#)]
 extern "C" {
+    #[wasm_bindgen(js_name = parallaxe_now_unix_secs)]
+    fn parallaxe_now_unix_secs() -> f64;
     #[wasm_bindgen(js_name = parallaxe_save_text_file)]
     async fn parallaxe_save_text_file(suggested_name: &str, content: &str) -> JsValue;
+}
+
+fn web_now_utc() -> time::OffsetDateTime {
+    let secs = parallaxe_now_unix_secs() as i64;
+    time::OffsetDateTime::from_unix_timestamp(secs)
+        .unwrap_or(time::macros::datetime!(2026-11-23 0:00 UTC))
 }
 
 fn web_storage() -> Option<web_sys::Storage> {
@@ -177,6 +188,8 @@ struct WebApp {
     active_fixture: String,
     json_import_input: String,
     json_import_error: Option<String>,
+    /// beta2 D4：当前报告是否来自外部 JSON 导入（需本机可信目录重算 Guard 闭包并提示复核）。
+    imported_report_external: bool,
     status: String,
     locale: Locale,
     dark: bool,
@@ -221,6 +234,7 @@ impl WebApp {
             active_fixture: "drive-login".to_string(),
             json_import_input: String::new(),
             json_import_error: None,
+            imported_report_external: false,
             status: "就绪：Web 端只生成规则与离线报告、不执行阻断、不发网络请求".to_string(),
             locale,
             dark,
@@ -327,6 +341,7 @@ impl WebApp {
                 }
                 self.report = report;
                 self.active_fixture = case_id.to_string();
+                self.imported_report_external = false;
                 self.json_import_error = None;
                 self.preview = None;
                 self.rule_status = None;
@@ -347,7 +362,8 @@ impl WebApp {
         if trimmed.is_empty() {
             return;
         }
-        match serde_json::from_str::<Report>(trimmed) {
+        // beta2 D4：校验报告版本、大小、时间戳与结构，并剥离不可信的预置处置计划。
+        match reports::validate_imported_report(trimmed) {
             Ok(report) => {
                 if let Some(first) = report.results.first() {
                     self.rule_target_override = first.target.clone();
@@ -355,20 +371,23 @@ impl WebApp {
                 let run_id = report.run_id.clone();
                 self.report = report;
                 self.active_fixture = format!("imported:{run_id}");
+                self.imported_report_external = true;
                 self.json_import_error = None;
                 self.preview = None;
                 self.rule_status = None;
                 self.status = match self.locale {
-                    Locale::ZhCn => format!("已本地解析桌面端报告 {run_id}（纯本地、零发包）"),
+                    Locale::ZhCn => {
+                        format!("已校验并本地解析外部报告 {run_id}（来源待复核；Guard 闭包将按本机可信目录重算）")
+                    }
                     Locale::EnUs => {
-                        format!("Parsed desktop report {run_id} locally (zero network)")
+                        format!("Validated external report {run_id} locally (unverified origin; Guard closure recomputed from trusted catalog)")
                     }
                 };
             }
             Err(err) => {
                 self.json_import_error = Some(match self.locale {
-                    Locale::ZhCn => format!("报告 JSON 解析失败：{err}"),
-                    Locale::EnUs => format!("Failed to parse report JSON: {err}"),
+                    Locale::ZhCn => format!("报告校验失败：{err}"),
+                    Locale::EnUs => format!("Report validation failed: {err}"),
                 });
             }
         }
@@ -467,17 +486,21 @@ impl WebApp {
     }
 
     fn build_guard_plan(&self) -> GuardPlan {
-        if let Some(existing) = self.report.plans.first() {
-            return existing.clone();
-        }
-        let targets: Vec<String> = self
+        // beta2 D4：绝不直接信任导入报告中自带的 `report.plans`；
+        // 每次预览/导出前一律按当前选集、本机可信目录与实际当前日期重新计算闭包。
+        let mut targets: Vec<String> = self
             .rule_target_override
             .split([',', ' ', '\n'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        let now = time::macros::datetime!(2026-11-23 0:00 UTC);
+        if targets.is_empty() {
+            if let Some(first) = self.report.results.first() {
+                targets.push(first.target.clone());
+            }
+        }
+        let now = web_now_utc();
         let run_id = format!("web-preview-{}", self.report.run_id);
         let source_interrupted =
             self.report.termination != parallaxe_core::contracts::Termination::Complete;
@@ -894,6 +917,16 @@ impl eframe::App for WebApp {
                             true
                         };
 
+                        if self.imported_report_external {
+                            ui.label(
+                                RichText::new(match self.locale {
+                                    Locale::ZhCn => "来源待复核：当前报告来自外部 JSON 导入，已按本机可信目录与当前日期重算处置闭包。",
+                                    Locale::EnUs => "Unverified origin: externally imported report; Guard closure recomputed from local trusted catalog and current date.",
+                                })
+                                .color(warn_fg),
+                            );
+                            ui.add_space(4.0);
+                        }
                         if mode_ready {
                             let plan = self.build_guard_plan();
                             let forensic_pause = forensics::guard_pause_from_report(&self.report);
@@ -902,7 +935,7 @@ impl eframe::App for WebApp {
                                 plan: &plan,
                                 format: self.rule_format,
                                 mode: self.rule_mode,
-                                generated_at: "2026-11-23T00:00:00Z".to_string(),
+                                generated_at: parallaxe_core::state::format_time(web_now_utc()),
                                 forensic_pause,
                             });
                             match res {

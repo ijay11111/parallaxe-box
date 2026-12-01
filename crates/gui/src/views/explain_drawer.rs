@@ -419,6 +419,46 @@ fn render_result_detail(
                 );
             });
         }
+        if !result.transport.redirect_hops.is_empty() {
+            egui::CollapsingHeader::new(
+                RichText::new(format!(
+                    "跳转记录（{} 跳）",
+                    result.transport.redirect_hops.len()
+                ))
+                .size(FONT_META)
+                .color(p.text_secondary),
+            )
+            .id_salt(("explain_redirect_hops", &result.target))
+            .open(Some(true))
+            .show(ui, |ui| {
+                for hop in &result.transport.redirect_hops {
+                    let dst = match (&hop.location_host, &hop.location_path) {
+                        (Some(h), Some(path)) => format!(" → {h}{path}"),
+                        (Some(h), None) => format!(" → {h}"),
+                        _ => String::new(),
+                    };
+                    let blocked = hop
+                        .blocked_reason
+                        .as_deref()
+                        .map(|r| format!(" [已停止: {r}]"))
+                        .unwrap_or_default();
+                    let line = format!(
+                        "#{} HTTP {} ({}){}{}",
+                        hop.hop + 1,
+                        hop.status,
+                        hop.host,
+                        dst,
+                        blocked
+                    );
+                    let color = if hop.blocked_reason.is_some() {
+                        p.warning_fg
+                    } else {
+                        p.text_secondary
+                    };
+                    ui.label(RichText::new(line).size(FONT_META).color(color));
+                }
+            });
+        }
         if !result.transport.attempts.is_empty() {
             egui::CollapsingHeader::new(
                 RichText::new(format!("传输尝试记录（{} 次）", result.transport.attempts.len()))

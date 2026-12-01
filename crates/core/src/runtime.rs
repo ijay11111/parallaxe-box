@@ -86,18 +86,40 @@ fn next_run_id(now: OffsetDateTime) -> String {
     format!("run-{nanos}")
 }
 
+fn proxy_path_fingerprint(options: &CheckOptions) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    for part in [
+        options.proxy_mode.as_str(),
+        options.proxy_path.as_deref().unwrap_or(""),
+        options.proxy.as_deref().unwrap_or(""),
+        options.pac_url.as_deref().unwrap_or(""),
+        options.interface.as_deref().unwrap_or(""),
+        if options.ipv4 { "v4" } else { "auto" },
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    let digest = hasher.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
 pub(crate) fn path_for(
     options: &CheckOptions,
 ) -> Result<(Path, Option<PathDiagnostic>), ConfigError> {
-    let mut path = Path::system(if options.proxy_path.is_some() {
-        "path-proxy-plan"
-    } else if options.proxy.is_some() {
-        "path-proxy"
-    } else if options.interface.is_some() {
-        "path-interface"
-    } else {
-        "path-system"
-    });
+    // beta2 E3：不同代理路线/接口生成独立脱敏指纹，防止换代理后混用旧路径新鲜度计数。
+    let path_id =
+        if options.proxy_path.is_some() || options.proxy.is_some() || options.pac_url.is_some() {
+            format!("path-proxy-{}", proxy_path_fingerprint(options))
+        } else if options.interface.is_some() {
+            format!("path-interface-{}", proxy_path_fingerprint(options))
+        } else {
+            "path-system".to_string()
+        };
+    let mut path = Path::system(path_id);
     path.requested_family = if options.ipv4 {
         RequestedFamily::V4
     } else {
@@ -251,6 +273,8 @@ pub fn network_plan(
         budget.max_concurrency = budget.max_concurrency.min(concurrency);
     }
     apply_budget_overrides(&mut budget, options)?;
+    let now = time::OffsetDateTime::now_utc();
+    let preflight = crate::manifest::preflight(registry, options, now)?;
     let planned: Vec<crate::schedule::PlannedTarget> = selection
         .ids
         .iter()
@@ -261,7 +285,50 @@ pub fn network_plan(
             protocol: crate::forensics::ProbeProtocol::TcpHttp,
         })
         .collect();
-    Ok(crate::schedule::risk_preview(
+    let admitted_planned: Vec<crate::schedule::PlannedTarget> = preflight
+        .manifest
+        .admitted_ids
+        .iter()
+        .filter_map(|id| registry.get(id))
+        .map(|target| crate::schedule::PlannedTarget {
+            target_id: target.raw.id.clone(),
+            host: target.host(),
+            protocol: crate::forensics::ProbeProtocol::TcpHttp,
+        })
+        .collect();
+    // beta2 B4：按与执行端一致的去重键计算获准逻辑探测数与预计新连接上限。
+    let mut dedupe_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let requested_family = if options.ipv4 {
+        AttemptFamily::V4
+    } else {
+        AttemptFamily::Auto
+    };
+    for id in &preflight.manifest.admitted_ids {
+        if let Some(target) = registry.get(id) {
+            let req = FetchRequest {
+                target_id: target.raw.id.clone(),
+                url: target.raw.url.clone(),
+                host: target.host(),
+                method: target.defaults.method.clone(),
+                family: requested_family,
+                protocol: crate::forensics::ProbeProtocol::TcpHttp,
+                timeout_ms: budget
+                    .request_timeout_ms
+                    .min(crate::targets::HARD_LIMITS.max_request_timeout_ms),
+                max_body_bytes: target
+                    .defaults
+                    .max_body_bytes
+                    .min(budget.max_body_bytes)
+                    .min(crate::targets::HARD_LIMITS.max_body_bytes),
+                max_redirects: target
+                    .max_redirects()
+                    .min(crate::targets::HARD_LIMITS.max_redirects),
+            };
+            dedupe_keys.insert(req.dedupe_key());
+        }
+    }
+    let logical_probes = dedupe_keys.len();
+    let mut preview = crate::schedule::risk_preview(
         selection.profile.as_deref(),
         if options.proxy.is_some() || options.interface.is_some() {
             "CURRENT_PATH_WITH_EXPLICIT_PROXY_OR_INTERFACE"
@@ -271,7 +338,16 @@ pub fn network_plan(
         &planned,
         &budget,
         options.node_sweep,
-    ))
+    );
+    preview.selected_count = selection.ids.len();
+    preview.admitted_count = preflight.manifest.admission_count;
+    preview.skipped_count = preflight.manifest.skipped.len();
+    preview.logical_probes = logical_probes;
+    preview.estimated_new_connections = logical_probes;
+    preview.requires_confirmation = preflight.requires_confirmation;
+    preview.estimated_admitted_wall_ms =
+        crate::schedule::estimate_wall_ms(&admitted_planned, &budget);
+    Ok(preview)
 }
 
 /// 运行前网络路径准备：展开选集 → 汇总 host → 探测/求值代理模式。
@@ -290,30 +366,41 @@ pub async fn prepare_network(
 }
 
 /// 用已产生的 RunManifest 准备网络（CLI/GUI 可在预算确认后显式调用）。
-/// 只接触 manifest.prepared_hosts，绝不使用全选集主机。
+/// 只接触 manifest.prepared_urls / prepared_hosts，绝不使用全选集主机。
 pub async fn prepare_network_for(
     manifest: &crate::RunManifest,
     options: &CheckOptions,
 ) -> Result<crate::proxy::NetworkPrep, ConfigError> {
     let hosts = crate::manifest::admitted_hosts(manifest);
-    if hosts.is_empty() {
+    if hosts.is_empty() && manifest.prepared_urls.is_empty() {
         // beta2 A2：零获准目标时完全跳过 prepare——包括 Auto 的候选端口探测、
         // CONNECT 握手与 PAC 下载。返回直连占位即可；没有目标会被尝试。
         return Ok(crate::proxy::NetworkPrep {
             default_proxy: None,
             routes: std::collections::HashMap::new(),
+            url_routes: std::collections::HashMap::new(),
             path_label: "NONE".to_string(),
             note: "预检：本次无获准目标，未准备任何网络路径（零发包）".to_string(),
             candidates: Vec::new(),
         });
     }
-    crate::proxy::prepare(
-        options.proxy_mode,
-        options.proxy.as_deref(),
-        options.pac_url.as_deref(),
-        &hosts,
-    )
-    .await
+    if !manifest.prepared_urls.is_empty() {
+        crate::proxy::prepare_for_urls(
+            options.proxy_mode,
+            options.proxy.as_deref(),
+            options.pac_url.as_deref(),
+            &manifest.prepared_urls,
+        )
+        .await
+    } else {
+        crate::proxy::prepare(
+            options.proxy_mode,
+            options.proxy.as_deref(),
+            options.pac_url.as_deref(),
+            &hosts,
+        )
+        .await
+    }
 }
 
 /// beta2 A1/A2 预检门禁：纯本地判定准入与预算，不发任何网络请求。
@@ -399,6 +486,7 @@ fn empty_result(
         transport: TransportLayerResult {
             attempts: Vec::new(),
             path_diagnostic: Some(diagnostic.to_string()),
+            redirect_hops: Vec::new(),
         },
         service_observed: ServiceObserved {
             surface: target.raw.surface.clone(),
@@ -744,8 +832,14 @@ pub async fn run_check_streaming(
                 method: target.defaults.method.clone(),
                 family: requested_family,
                 protocol: transport.binding(id).0,
-                timeout_ms: budget.request_timeout_ms,
-                max_body_bytes: target.defaults.max_body_bytes.min(budget.max_body_bytes),
+                timeout_ms: budget
+                    .request_timeout_ms
+                    .min(crate::targets::HARD_LIMITS.max_request_timeout_ms),
+                max_body_bytes: target
+                    .defaults
+                    .max_body_bytes
+                    .min(budget.max_body_bytes)
+                    .min(crate::targets::HARD_LIMITS.max_body_bytes),
                 max_redirects: target
                     .max_redirects()
                     .min(crate::targets::HARD_LIMITS.max_redirects),
@@ -753,14 +847,126 @@ pub async fn run_check_streaming(
             requests.push(request);
         }
         let cancel_requested = *cancel_rx.borrow();
-        let batch = probe::run_batch_checked(
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut finished_results: HashMap<String, ResultRecord> = HashMap::new();
+        let observed_at_str = crate::state::format_time(now);
+
+        let batch_fut = probe::run_batch_checked(
             transport,
             requests,
             budget,
             cancel_rx.clone(),
             options.qos_control.clone().unwrap_or_default(),
-        )
-        .await?;
+            Some(progress_tx),
+        );
+        tokio::pin!(batch_fut);
+
+        // beta2 C1：实时消费 BatchEvent，任务真正开始时发 TargetStarted，
+        // 快目标完成时立刻发 EvidenceObserved + TargetFinished，不再等整批结束。
+        let handle_batch_event =
+            |event: probe::BatchEvent,
+             log: &mut EventLog,
+             finished_results: &mut HashMap<String, ResultRecord>,
+             covered: &mut HashMap<String, Covered>,
+             network_request_count: &mut u64| {
+                match event {
+                    probe::BatchEvent::Started { targets } => {
+                        for id in targets {
+                            log.target_started(&id, &path.path_id, 1);
+                        }
+                    }
+                    probe::BatchEvent::Finished {
+                        targets,
+                        outcome,
+                        markers: qos_markers,
+                    } => {
+                        for (id, is_owner) in targets {
+                            let Some(target) = registry.get(&id) else {
+                                continue;
+                            };
+                            let mut per_target_outcome = (*outcome).clone();
+                            if !is_owner {
+                                per_target_outcome.request_count = 0;
+                            }
+                            let sample = Sample::from_outcome(&per_target_outcome);
+                            let evaluation = signals::evaluate(
+                                registry,
+                                target,
+                                &sample,
+                                &path.path_id,
+                                &observed_at_str,
+                                false,
+                            );
+                            let diagnostic = path_diagnostic
+                                .unwrap_or_else(|| path_diagnostic_for(&per_target_outcome));
+                            let mut result = verdict::decide(VerdictInput {
+                                registry,
+                                target,
+                                evaluation: &evaluation,
+                                outcome: &per_target_outcome,
+                                path: &path,
+                                path_diagnostic: diagnostic,
+                                fixture: false,
+                                now,
+                                store: store.as_ref(),
+                                expectation: expectation.as_ref(),
+                                capability_unsupported: None,
+                                cancelled: false,
+                                global_timeout: false,
+                            });
+                            if let Some(marker) =
+                                crate::forensics::service_contract_marker(target, &sample, &result)
+                            {
+                                result.risk_signal.markers.push(marker);
+                            }
+                            result.risk_signal.markers.extend(qos_markers.clone());
+                            attach_user_audit(registry, target, &mut result);
+                            for item in &result.evidence {
+                                log.evidence_observed(&id, item);
+                            }
+                            if network {
+                                *network_request_count += per_target_outcome.request_count;
+                            }
+                            covered.insert(
+                                id.clone(),
+                                verdict::covered(&result, per_target_outcome.http_received()),
+                            );
+                            log.target_finished(&result);
+                            finished_results.insert(id, result);
+                        }
+                    }
+                }
+            };
+
+        let batch = loop {
+            tokio::select! {
+                biased;
+                maybe_ev = progress_rx.recv() => {
+                    if let Some(ev) = maybe_ev {
+                        handle_batch_event(
+                            ev,
+                            &mut log,
+                            &mut finished_results,
+                            &mut covered,
+                            &mut network_request_count,
+                        );
+                    }
+                }
+                res = &mut batch_fut => {
+                    break res?;
+                }
+            }
+        };
+        while let Ok(ev) = progress_rx.try_recv() {
+            handle_batch_event(
+                ev,
+                &mut log,
+                &mut finished_results,
+                &mut covered,
+                &mut network_request_count,
+            );
+        }
+
         let timed_out = batch.timed_out;
         let stopped_for_http = batch.stopped_for_http;
         if cancel_requested || *cancel_rx.borrow() {
@@ -770,91 +976,50 @@ pub async fn run_check_streaming(
         } else if stopped_for_http {
             termination = Termination::Partial;
         }
-        let mut by_target: HashMap<_, _> = batch
-            .items
-            .into_iter()
-            .map(|(id, out, markers)| (id, (out, markers)))
-            .collect();
+        // 最终报告沿用确定性目录顺序，并对未完成项如实记账（已发起中断 vs 排队中取消）。
         for id in &admitted_ids {
+            if let Some(result) = finished_results.remove(id) {
+                results.push(result);
+                continue;
+            }
             let target = registry
                 .get(id)
                 .ok_or_else(|| ConfigError::field("check", format!("未知目标 {id}")))?;
-            let (outcome, qos_markers) = match by_target.remove(id) {
-                Some(outcome) => outcome,
-                None => {
-                    let missing_reason = if stopped_for_http {
-                        reason::QOS_HTTP_STOP
-                    } else if termination == Termination::GlobalTimeout {
-                        reason::GLOBAL_TIMEOUT
-                    } else {
-                        reason::CANCELLED
-                    };
-                    let mut result = empty_result(
-                        target,
-                        &path,
-                        State::Unknown,
-                        missing_reason,
-                        missing_reason,
-                    );
-                    result.expectation = expectation
-                        .as_ref()
-                        .map(crate::verdict::expectation_for_empty);
-                    attach_user_audit(registry, target, &mut result);
-                    reasons.insert(id.clone(), missing_reason.to_string());
-                    log.target_started(id, &path.path_id, 1);
-                    log.target_finished(&result);
-                    results.push(result);
-                    continue;
-                }
+            let missing_reason = if stopped_for_http {
+                reason::QOS_HTTP_STOP
+            } else if termination == Termination::GlobalTimeout {
+                reason::GLOBAL_TIMEOUT
+            } else {
+                reason::CANCELLED
             };
-            log.target_started(id, &path.path_id, 1);
-            let sample = Sample::from_outcome(&outcome);
-            let evaluation = signals::evaluate(
-                registry,
+            let mut result = empty_result(
                 target,
-                &sample,
-                &path.path_id,
-                &crate::state::format_time(now),
-                false,
+                &path,
+                State::Unknown,
+                missing_reason,
+                missing_reason,
             );
-            let diagnostic = path_diagnostic.unwrap_or_else(|| path_diagnostic_for(&outcome));
-            let mut result = verdict::decide(VerdictInput {
-                registry,
-                target,
-                evaluation: &evaluation,
-                outcome: &outcome,
-                path: &path,
-                path_diagnostic: diagnostic,
-                fixture: false,
-                now,
-                store: store.as_ref(),
-                expectation: expectation.as_ref(),
-                capability_unsupported: None,
-                cancelled: false,
-                global_timeout: false,
-            });
-            if let Some(marker) =
-                crate::forensics::service_contract_marker(target, &sample, &result)
-            {
-                result.risk_signal.markers.push(marker);
+            // beta2 C4：在途被取消/超时的 owner 请求保留真实已发计数，不低估物理动作。
+            if batch.aborted_owner_targets.contains(id) {
+                result.request_count = 1;
+                if network {
+                    network_request_count += 1;
+                }
             }
-            result.risk_signal.markers.extend(qos_markers);
+            result.expectation = expectation
+                .as_ref()
+                .map(crate::verdict::expectation_for_empty);
             attach_user_audit(registry, target, &mut result);
-            for item in &result.evidence {
-                log.evidence_observed(id, item);
-            }
-            network_request_count += if network { outcome.request_count } else { 0 };
-            covered.insert(
-                id.clone(),
-                verdict::covered(&result, outcome.http_received()),
-            );
+            reasons.insert(id.clone(), missing_reason.to_string());
+            // beta2 C1：未开始排队的任务绝不伪造 TargetStarted，仅发出终态 TargetFinished。
             log.target_finished(&result);
             results.push(result);
         }
     }
 
+    // beta2 E3：新鲜度状态盘写入失败时不得丢弃已完成取证，发出告警事件并继续产出完整报告。
     if let Some(error) = store.error() {
-        return Err(ConfigError::field("--state-dir", error));
+        log.error("freshness", "STALE_DIR_UNWRITABLE", &error, true, None);
     }
     report.results = results;
     report.coverage = build_coverage(registry, &selected, &covered, &reasons);
@@ -952,6 +1117,7 @@ fn run_fixture(
         request_count: case.expected_request_count,
         error: None,
         observed_family: case.sample.observed_family,
+        redirect_hops: case.sample.redirect_hops.clone(),
     };
     log.target_started(target.id(), &path.path_id, 1);
     let result = verdict::decide(VerdictInput {
@@ -1216,6 +1382,7 @@ pub async fn run_user_import_offline_preview(
             request_count: 1,
             error: None,
             observed_family: sample.observed_family,
+            redirect_hops: sample.redirect_hops.clone(),
         };
         let mut result = verdict::decide(VerdictInput {
             registry,
@@ -1273,6 +1440,7 @@ fn synthesize_preview_sample_for_target(registry: &Registry, target: &Target) ->
             complete: true,
             truncated: false,
             observed_family: Some(crate::contracts::ObservedFamily::V4),
+            redirect_hops: Vec::new(),
         }
     } else if has_kind("json") {
         Sample {
@@ -1283,6 +1451,7 @@ fn synthesize_preview_sample_for_target(registry: &Registry, target: &Target) ->
             complete: true,
             truncated: false,
             observed_family: Some(crate::contracts::ObservedFamily::V4),
+            redirect_hops: Vec::new(),
         }
     } else if has_kind("redirect_host") || has_kind("redirect_param") {
         Sample {
@@ -1293,6 +1462,7 @@ fn synthesize_preview_sample_for_target(registry: &Registry, target: &Target) ->
             complete: true,
             truncated: false,
             observed_family: Some(crate::contracts::ObservedFamily::V4),
+            redirect_hops: Vec::new(),
         }
     } else {
         Sample {
@@ -1303,6 +1473,7 @@ fn synthesize_preview_sample_for_target(registry: &Registry, target: &Target) ->
             complete: true,
             truncated: false,
             observed_family: Some(crate::contracts::ObservedFamily::V4),
+            redirect_hops: Vec::new(),
         }
     }
 }

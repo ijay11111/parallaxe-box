@@ -18,6 +18,7 @@ pub struct Sample {
     pub complete: bool,
     pub truncated: bool,
     pub observed_family: Option<crate::contracts::ObservedFamily>,
+    pub redirect_hops: Vec<crate::contracts::RedirectHop>,
 }
 
 impl Sample {
@@ -31,6 +32,7 @@ impl Sample {
             complete: outcome.complete,
             truncated: outcome.truncated,
             observed_family: outcome.observed_family,
+            redirect_hops: outcome.redirect_hops.clone(),
         }
     }
 
@@ -360,11 +362,24 @@ pub fn evaluate(
                 }
             }
             "redirect_host" => {
-                if let Some(location) = location
-                    .as_ref()
-                    .filter(|_| matches!(sample.status, Some(300..=399)))
-                {
-                    if let Some((host, _)) = split_location(location.as_str()) {
+                // beta2 B2：允许跟跳的表面在 302 → 200 时，首跳跳转主机仍应参与取证。
+                let has_redirect = matches!(sample.status, Some(300..=399))
+                    || sample
+                        .redirect_hops
+                        .iter()
+                        .any(|hop| (300..=399).contains(&hop.status));
+                if has_redirect {
+                    let host = sample
+                        .redirect_hops
+                        .iter()
+                        .find(|hop| (300..=399).contains(&hop.status))
+                        .and_then(|hop| hop.location_host.clone())
+                        .or_else(|| {
+                            location
+                                .as_ref()
+                                .and_then(|url| split_location(url.as_str()).map(|(h, _)| h))
+                        });
+                    if let Some(host) = host {
                         out.push(evidence(
                             target,
                             rule,
@@ -381,10 +396,15 @@ pub fn evaluate(
                 }
             }
             "redirect_param" => {
-                if let Some(location) = location.as_ref().filter(|url| {
-                    matches!(sample.status, Some(300..=399))
-                        && split_location(url.as_str()).is_some()
-                }) {
+                let has_redirect = matches!(sample.status, Some(300..=399))
+                    || sample
+                        .redirect_hops
+                        .iter()
+                        .any(|hop| (300..=399).contains(&hop.status));
+                if let Some(location) = location
+                    .as_ref()
+                    .filter(|url| has_redirect && split_location(url.as_str()).is_some())
+                {
                     for key in rule.extract.pattern.split(',').map(str::trim) {
                         if let Some((_, value)) = location
                             .query_pairs()
@@ -638,6 +658,7 @@ pub fn parse_http_text(text: &str) -> Option<Sample> {
         complete: true,
         truncated: false,
         observed_family: None,
+        redirect_hops: Vec::new(),
     })
 }
 

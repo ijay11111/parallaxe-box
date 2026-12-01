@@ -110,6 +110,7 @@ fn fixture_files_follow_contract_and_match_expectations() {
             request_count: meta["expected"]["request_count"].as_u64().unwrap_or(1),
             error: None,
             observed_family: Some(ObservedFamily::V4),
+            redirect_hops: Vec::new(),
         };
         let store = NullStore::default();
         let result = decide(VerdictInput {

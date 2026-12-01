@@ -40,9 +40,10 @@ pub use contracts::{
     normalize_country, Agreement, Attempt, AttemptFamily, BindStatus, Confidence, Conflict,
     Coverage, Covered, Event, EventName, Evidence, Expectation, ExpectationStatus, Freshness,
     FreshnessStatus, GuardPlan, Layer, LayerRef, LayerValue, LocalPolicy, Mode, ObservedFamily,
-    Path, Report, RequestedFamily, ResultRecord, RiskSignal, ServiceObserved, Source, State,
-    Termination, TransportLayerResult, Uncovered, Vote, ACCOUNT_MODE, BROWSER_PROFILE_SOURCES,
-    CREDENTIAL_SOURCES, EVENT_SCHEMA, REPORT_SCHEMA, SESSION_MODE, TOOL_NAME,
+    Path, RedirectHop, Report, RequestedFamily, ResultRecord, RiskSignal, ServiceObserved, Source,
+    State, Termination, TransportLayerResult, Uncovered, Vote, ACCOUNT_MODE,
+    BROWSER_PROFILE_SOURCES, CREDENTIAL_SOURCES, EVENT_SCHEMA, REPORT_SCHEMA, SESSION_MODE,
+    TOOL_NAME,
 };
 pub use eligibility::{EligibilityCategory, EligibilityNote};
 pub use i18n::{translate, Locale};

@@ -463,6 +463,128 @@ fn domain_list(domains: &[String]) -> String {
     out
 }
 
+/// beta2 D2：事务式批量写入 Guard 导出工件（绝不删除用户原有文件）。
+///
+/// 1. 校验全部文件名不含路径分隔符或 `..`；
+/// 2. 先把全部工件写入目标目录下的独占临时文件并 `sync_all()`；任一写入失败仅清理临时文件；
+/// 3. 逐个提交：若目标路径已存在则先备份到独占 `.bak-*` 再原子替换；
+///    任一提交失败立即恢复所有已备份的原有文件并删除本次新建文件，确保原文件完好且无残留。
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_bundle_atomic(
+    dir: &std::path::Path,
+    bundle: &ExportBundle,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static EXPORT_SEQ: AtomicU64 = AtomicU64::new(0);
+    if !dir.is_dir() {
+        return Err(format!("所选目录不存在或不可访问：{}", dir.display()));
+    }
+    for artifact in &bundle.artifacts {
+        if artifact.name.is_empty()
+            || artifact.name.contains('/')
+            || artifact.name.contains('\\')
+            || artifact.name == "."
+            || artifact.name == ".."
+            || artifact.name.contains("..")
+        {
+            return Err(format!("非法导出文件名：{}", artifact.name));
+        }
+    }
+
+    let stamp = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
+        EXPORT_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+
+    // 阶段 1：全部写入独占临时文件并 sync_all。
+    let mut staged: Vec<(std::path::PathBuf, std::path::PathBuf)> =
+        Vec::with_capacity(bundle.artifacts.len());
+    for (idx, artifact) in bundle.artifacts.iter().enumerate() {
+        let dest = dir.join(&artifact.name);
+        let tmp = dir.join(format!(".{}.tmp-{stamp}-{idx}", artifact.name));
+        let write_res = (|| -> std::io::Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)?;
+            file.write_all(artifact.content.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            for (prev_tmp, _) in &staged {
+                let _ = std::fs::remove_file(prev_tmp);
+            }
+            return Err(format!("写入临时文件 {} 失败：{err}", artifact.name));
+        }
+        staged.push((tmp, dest));
+    }
+
+    // 阶段 2：带备份恢复的提交，确保中途失败时原有文件被原样恢复。
+    let mut committed: Vec<(std::path::PathBuf, Option<std::path::PathBuf>)> =
+        Vec::with_capacity(staged.len());
+    for (idx, (tmp, dest)) in staged.iter().enumerate() {
+        if dest.is_dir() {
+            rollback_guard_export(&committed, &staged[idx..]);
+            return Err(format!("目标路径是目录，拒绝覆盖：{}", dest.display()));
+        }
+        let backup = if dest.exists() {
+            let bak = dir.join(format!(
+                ".{}.bak-{stamp}-{idx}",
+                dest.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("artifact")
+            ));
+            if let Err(err) = std::fs::rename(dest, &bak) {
+                rollback_guard_export(&committed, &staged[idx..]);
+                return Err(format!("备份原有文件 {} 失败：{err}", dest.display()));
+            }
+            Some(bak)
+        } else {
+            None
+        };
+        if let Err(err) = std::fs::rename(tmp, dest) {
+            if let Some(bak) = &backup {
+                let _ = std::fs::rename(bak, dest);
+            }
+            rollback_guard_export(&committed, &staged[idx..]);
+            return Err(format!("提交导出文件 {} 失败：{err}", dest.display()));
+        }
+        committed.push((dest.clone(), backup));
+    }
+
+    // 阶段 3：全部提交成功后清理临时备份文件。
+    let mut written = Vec::with_capacity(committed.len());
+    for (dest, backup) in committed {
+        if let Some(bak) = backup {
+            let _ = std::fs::remove_file(bak);
+        }
+        written.push(dest);
+    }
+    Ok(written)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn rollback_guard_export(
+    committed: &[(std::path::PathBuf, Option<std::path::PathBuf>)],
+    remaining_staged: &[(std::path::PathBuf, std::path::PathBuf)],
+) {
+    for (dest, backup) in committed.iter().rev() {
+        let _ = std::fs::remove_file(dest);
+        if let Some(bak) = backup {
+            let _ = std::fs::rename(bak, dest);
+        }
+    }
+    for (tmp, _) in remaining_staged {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -94,12 +94,10 @@ pub fn plan_slots(requests: &[FetchRequest], budget: &Budget) -> Vec<SendSlot> {
             *host_order.get(&request.host).unwrap_or(&0)
         };
         let ordinal = seen.entry(key.clone()).or_insert(0);
-        let base = u64::from(*ordinal) * interval
-            + if is_new_host {
-                u64::from(host_rank) * inter_target
-            } else {
-                0
-            };
+        // beta2 B5：每个主机保留自己的基准时刻 `host_rank * inter_target`，
+        // 同主机后续请求在此基准上按 `ordinal * interval` 顺延，
+        // 避免 `inter_target > interval` 时后续请求反被排在首条之前。
+        let base = u64::from(host_rank) * inter_target + u64::from(*ordinal) * interval;
         let cooldown_batches = if key.protocol == ProbeProtocol::UdpQuic {
             u64::from(*ordinal) / u64::from(batch_size)
         } else {
@@ -123,7 +121,7 @@ pub struct PlannedTarget {
     pub protocol: ProbeProtocol,
 }
 
-/// 运行前风险预览（T-7-09a）：目标/节点/协议分布、预计新连接与会话、并发与耗时。
+/// 运行前风险预览（T-7-09a / beta2 B4）：目标/节点/协议分布、预计新连接与会话、并发与耗时。
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkRiskPreview {
     pub schema: String,
@@ -132,6 +130,10 @@ pub struct NetworkRiskPreview {
     pub scan_mode: String,
     pub requires_confirmation: bool,
     pub target_count: usize,
+    pub selected_count: usize,
+    pub admitted_count: usize,
+    pub skipped_count: usize,
+    pub logical_probes: usize,
     pub node_count: usize,
     pub tcp_http_targets: usize,
     pub udp_quic_targets: usize,
@@ -148,9 +150,40 @@ pub struct NetworkRiskPreview {
     pub batch_cooldown_ms: u64,
     pub node_retest: u32,
     pub estimated_wall_ms: u64,
+    pub estimated_admitted_wall_ms: u64,
     pub high_risk_protocols: Vec<String>,
     pub zero_packet: bool,
     pub note: String,
+}
+
+/// 复用统一调度器 `plan_slots` 估算一组计划目标的墙钟耗时（不触发 I/O）。
+pub fn estimate_wall_ms(planned: &[PlannedTarget], budget: &Budget) -> u64 {
+    if planned.is_empty() {
+        return 0;
+    }
+    let timeout = budget
+        .request_timeout_ms
+        .min(HARD_LIMITS.max_request_timeout_ms);
+    let synthetic: Vec<FetchRequest> = planned
+        .iter()
+        .map(|item| FetchRequest {
+            target_id: item.target_id.clone(),
+            url: format!("https://{}/", item.host),
+            host: item.host.clone(),
+            method: "GET".to_string(),
+            family: crate::contracts::AttemptFamily::Auto,
+            protocol: item.protocol,
+            timeout_ms: timeout,
+            max_body_bytes: budget.max_body_bytes,
+            max_redirects: 0,
+        })
+        .collect();
+    let max_offset = plan_slots(&synthetic, budget)
+        .into_iter()
+        .map(|slot| slot.offset_ms)
+        .max()
+        .unwrap_or(0);
+    max_offset.saturating_add(timeout)
 }
 
 /// 由计划目标与预算生成风险预览；不触发任何网络 I/O。
@@ -166,30 +199,19 @@ pub fn risk_preview(
         .filter(|item| item.protocol == ProbeProtocol::TcpHttp)
         .count();
     let udp_quic_targets = planned.len().saturating_sub(tcp_http_targets);
-    let mut per_host: BTreeMap<&str, u32> = BTreeMap::new();
-    for item in planned {
-        *per_host.entry(item.host.as_str()).or_insert(0) += 1;
-    }
     let interval = effective_interval(budget);
     let batch_size = effective_batch_size(budget);
     let cooldown = effective_cooldown(budget);
-    let mut estimated_wall_ms = budget
-        .request_timeout_ms
-        .min(HARD_LIMITS.max_request_timeout_ms);
-    for count in per_host.values() {
-        let extra = u64::from(count.saturating_sub(1)) * interval;
-        let udp_batches = if udp_quic_targets > 0 {
-            u64::from(*count) / u64::from(batch_size)
-        } else {
-            0
-        };
-        estimated_wall_ms =
-            estimated_wall_ms.max(budget.request_timeout_ms + extra + udp_batches * cooldown);
-    }
+    let estimated_wall_ms = estimate_wall_ms(planned, budget);
     let mut high_risk_protocols = Vec::new();
     if udp_quic_targets > 0 {
         high_risk_protocols.push("UDP_QUIC".to_string());
     }
+    let effective_global = budget.max_concurrency.min(HARD_LIMITS.max_concurrency);
+    let effective_tcp = budget
+        .tcp_concurrency
+        .min(HARD_LIMITS.max_tcp_concurrency)
+        .min(effective_global);
     NetworkRiskPreview {
         schema: "parallaxe.network-plan/v1".to_string(),
         profile: profile.map(str::to_string),
@@ -206,6 +228,10 @@ pub fn risk_preview(
         },
         requires_confirmation: planned.len() > 30,
         target_count: planned.len(),
+        selected_count: planned.len(),
+        admitted_count: planned.len(),
+        skipped_count: 0,
+        logical_probes: planned.len(),
         node_count: 0,
         tcp_http_targets,
         udp_quic_targets,
@@ -213,11 +239,8 @@ pub fn risk_preview(
         dns_queries: 0,
         estimated_new_connections: planned.len(),
         estimated_udp_quic_sessions: 0,
-        max_concurrency: budget.max_concurrency.min(HARD_LIMITS.max_concurrency),
-        tcp_concurrency: budget
-            .tcp_concurrency
-            .min(HARD_LIMITS.max_tcp_concurrency)
-            .min(budget.max_concurrency),
+        max_concurrency: effective_global,
+        tcp_concurrency: effective_tcp,
         udp_quic_concurrency: budget
             .udp_quic_concurrency
             .min(HARD_LIMITS.max_udp_quic_concurrency),
@@ -227,6 +250,7 @@ pub fn risk_preview(
         batch_cooldown_ms: cooldown,
         node_retest: budget.node_retest.min(HARD_LIMITS.max_node_retest),
         estimated_wall_ms,
+        estimated_admitted_wall_ms: estimated_wall_ms,
         high_risk_protocols,
         zero_packet: true,
         note: "本预览只描述计划与预算，不发起任何网络请求；节点信息来自当前路径，不做自动选择/故障转移。"

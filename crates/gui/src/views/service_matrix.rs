@@ -279,7 +279,7 @@ pub fn visible_target_order(
     };
     let locale = state.current_locale();
     let matches_group = |target: &str| {
-        group_filter.map_or(true, |g| target_group_label(registry, target, locale) == g)
+        group_filter.is_none_or(|g| target_group_label(registry, target, locale) == g)
     };
     let mut rows: Vec<&ResultRecord> = state
         .filtered_results(run)
@@ -1155,7 +1155,7 @@ pub fn render(
     let matches_group = |target: &str| {
         group_filter_value
             .as_deref()
-            .map_or(true, |g| target_group_label(registry, target, locale) == g)
+            .is_none_or(|g| target_group_label(registry, target, locale) == g)
     };
     if let Some(run) = state.active_run() {
         let mut dest_rows: Vec<&ResultRecord> = state

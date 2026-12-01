@@ -51,15 +51,30 @@ use crate::views::{
     service_matrix, settings_page, target_tree, timeline_view, top_bar, UiAction,
 };
 
+fn format_restore_notice(
+    res: Result<parallaxe_core::targets::UserStateRestoreReport, parallaxe_core::ConfigError>,
+) -> Option<String> {
+    match res {
+        Ok(report) if report.skipped_targets > 0 => Some(format!(
+            "已恢复 {} 项授权，跳过 {} 项变更条目（需重新确认）",
+            report.restored_targets, report.skipped_targets
+        )),
+        Ok(_) => None,
+        Err(err) => Some(format!("授权恢复失败（{err}）；当前按默认零发包启动")),
+    }
+}
+
 /// 启动原生 `eframe/egui` 窗口（仅绑定本机图形会话，不监听任何网络端口）。
 pub fn run_native(mut registry: Registry) -> Result<(), String> {
     let settings_path = settings_store::default_desktop_settings_path();
     let (settings, _) = settings_store::load_or_default(settings_path.as_deref());
     registry.set_distribution_mode(registry.distribution_mode() || settings.distribution_mode);
-    // 发行包"永久生效"授权：仅在有发行包模式时从用户状态目录恢复（绝不写回 assets/）。
+    // beta2 E1：发行包"永久生效"授权恢复结果必须透传到界面，绝不静默丢弃错误或跳过数。
+    let mut restore_notice: Option<String> = None;
     if registry.distribution_mode() {
         if let Some(state_dir) = parallaxe_core::state::default_user_state_dir() {
-            let _ = registry.restore_default_bundle_state(&state_dir);
+            restore_notice =
+                format_restore_notice(registry.restore_default_bundle_state(&state_dir));
         }
     }
     let mut viewport = egui::ViewportBuilder::default()
@@ -79,11 +94,15 @@ pub fn run_native(mut registry: Registry) -> Result<(), String> {
         options,
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
-            let app = ParallaxeGuiApp::new_with_settings_path(
+            let mut app = ParallaxeGuiApp::new_with_settings_path(
                 registry,
                 cc.egui_ctx.clone(),
                 settings_path,
             );
+            if let Some(notice) = restore_notice {
+                app.default_bundle.feedback = Some(Err(notice.clone()));
+                app.settings_notice = Some(notice);
+            }
             apply_theme(&cc.egui_ctx, app.theme);
             Ok(Box::new(app))
         }),
@@ -103,13 +122,15 @@ pub fn run_native_android(
         .map(|dir| dir.join("settings.jsonl"));
     let (settings, _) = settings_store::load_or_default(settings_path.as_deref());
     registry.set_distribution_mode(registry.distribution_mode() || settings.distribution_mode);
+    let mut restore_notice: Option<String> = None;
     if registry.distribution_mode() {
         if let Some(state_dir) = settings_path
             .as_ref()
             .and_then(|path| path.parent())
             .map(|dir| dir.join("user-state"))
         {
-            let _ = registry.restore_default_bundle_state(&state_dir);
+            restore_notice =
+                format_restore_notice(registry.restore_default_bundle_state(&state_dir));
         }
     }
     let mut options = eframe::NativeOptions {
@@ -127,11 +148,15 @@ pub fn run_native_android(
         options,
         Box::new(move |cc| {
             install_cjk_fonts(&cc.egui_ctx);
-            let gui_app = ParallaxeGuiApp::new_with_settings_path(
+            let mut gui_app = ParallaxeGuiApp::new_with_settings_path(
                 registry,
                 cc.egui_ctx.clone(),
                 settings_path,
             );
+            if let Some(notice) = restore_notice {
+                gui_app.default_bundle.feedback = Some(Err(notice.clone()));
+                gui_app.settings_notice = Some(notice);
+            }
             apply_theme(&cc.egui_ctx, gui_app.theme);
             Ok(Box::new(gui_app))
         }),

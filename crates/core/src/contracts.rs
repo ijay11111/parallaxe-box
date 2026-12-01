@@ -311,11 +311,28 @@ pub struct LayerValue {
     pub reason: Option<String>,
 }
 
+/// 单次 HTTP 跳转记录（beta2 B2：区分首跳状态、跳转主机、跳转信号与终端正文）。
+/// 仅记录脱敏后的主机与路径，不包含查询参数、片段或凭据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedirectHop {
+    pub hop: u32,
+    pub status: u16,
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+}
+
 /// 四层结果中的 transport。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TransportLayerResult {
     pub attempts: Vec<Attempt>,
     pub path_diagnostic: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_hops: Vec<RedirectHop>,
 }
 
 /// 四层结果中的 service_observed。

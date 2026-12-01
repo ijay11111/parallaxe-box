@@ -29,6 +29,7 @@ fn result_for(registry: &Registry, id: &str, state: State) -> ResultRecord {
         transport: TransportLayerResult {
             attempts: Vec::new(),
             path_diagnostic: Some("SYSTEM_PATH".to_string()),
+            redirect_hops: Vec::new(),
         },
         service_observed: ServiceObserved {
             surface: target.raw.surface.clone(),

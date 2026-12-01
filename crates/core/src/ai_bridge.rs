@@ -364,6 +364,8 @@ impl BridgeControl {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ResultStatus {
     Completed,
+    /// beta2 C4：运行因超时或 403/429 停发而部分完成，保留已采集的脱敏部分报告。
+    Partial,
     Denied,
     Failed,
 }
@@ -374,6 +376,8 @@ pub struct BridgeResult {
     pub schema: String,
     pub request_id: String,
     pub status: ResultStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub termination: Option<crate::contracts::Termination>,
     pub completed_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
@@ -392,10 +396,17 @@ pub struct BridgeResult {
 impl BridgeResult {
     pub fn completed(request: &BridgeRequest, report: Report, autonomous: bool) -> Self {
         let report = sanitize_report(report);
+        let termination = report.termination;
+        let status = if termination == crate::contracts::Termination::Complete {
+            ResultStatus::Completed
+        } else {
+            ResultStatus::Partial
+        };
         Self {
             schema: RESULT_SCHEMA.to_string(),
             request_id: request.request_id.clone(),
-            status: ResultStatus::Completed,
+            status,
+            termination: Some(termination),
             completed_at: format_time(OffsetDateTime::now_utc()),
             run_id: Some(report.run_id.clone()),
             autonomous,
@@ -412,6 +423,7 @@ impl BridgeResult {
             schema: RESULT_SCHEMA.to_string(),
             request_id: request.request_id.clone(),
             status: ResultStatus::Denied,
+            termination: None,
             completed_at: format_time(OffsetDateTime::now_utc()),
             run_id: None,
             autonomous: false,
@@ -428,6 +440,7 @@ impl BridgeResult {
             schema: RESULT_SCHEMA.to_string(),
             request_id: request.request_id.clone(),
             status: ResultStatus::Failed,
+            termination: Some(crate::contracts::Termination::Failed),
             completed_at: format_time(OffsetDateTime::now_utc()),
             run_id: None,
             autonomous: false,
@@ -624,21 +637,32 @@ impl BridgePaths {
         controls
     }
 
-    /// 清理超过 TTL 的请求、决定与结果（宿主每次轮询可调用）。
+    /// beta2 E5：按统一生命周期清理过期文件。
+    /// - 未决定且超过 `REQUEST_TTL_SECONDS` 的待办请求立即清理；
+    /// - 已有决定或结果的请求跟随 `RESULT_TTL_SECONDS` 保留，供客户端重连查询；
+    /// - 决定按 `expires_at` 清理；结果按 `completed_at + RESULT_TTL_SECONDS` 清理。
     pub fn cleanup_expired(&self) {
         let now = OffsetDateTime::now_utc();
+        let decisions_dir = self.decisions_dir();
+        let results_dir = self.results_dir();
         cleanup_dir(&self.requests_dir(), now, |request: &BridgeRequest| {
-            parse_time(&request.expires_at)
+            let has_followup = decisions_dir
+                .join(format!("{}.json", request.request_id))
+                .exists()
+                || results_dir
+                    .join(format!("{}.json", request.request_id))
+                    .exists();
+            if has_followup {
+                parse_time(&request.created_at).map(|at| at + Duration::seconds(RESULT_TTL_SECONDS))
+            } else {
+                parse_time(&request.expires_at)
+            }
         });
-        cleanup_dir(&self.decisions_dir(), now, |decision: &BridgeDecision| {
+        cleanup_dir(&decisions_dir, now, |decision: &BridgeDecision| {
             parse_time(&decision.expires_at)
         });
-        cleanup_dir(&self.results_dir(), now, |result: &BridgeResult| {
+        cleanup_dir(&results_dir, now, |result: &BridgeResult| {
             parse_time(&result.completed_at).map(|at| at + Duration::seconds(RESULT_TTL_SECONDS))
-        });
-        // 已决定/已完成的请求文件在 10 分钟后删除，避免残留。
-        cleanup_dir(&self.requests_dir(), now, |request: &BridgeRequest| {
-            parse_time(&request.expires_at).map(|at| at + Duration::seconds(600))
         });
     }
 }
@@ -665,12 +689,9 @@ pub fn scope_digest(scope: &AiScope, min_interval_ms: u64, batch_size: u32) -> S
     hex_sha256(canonical.as_bytes())
 }
 
-/// 报告脱敏：强制关闭原始 IP 展示，其余字段原样保留。
-pub fn sanitize_report(mut report: Report) -> Report {
-    for row in &mut report.results {
-        row.destination.set_show_ip(false);
-    }
-    report
+/// 报告脱敏：复用统一脱敏投影（关闭原始 IP、清除代理端点与公开 URL 查询参数）。
+pub fn sanitize_report(report: Report) -> Report {
+    crate::reports::sanitize_report(report)
 }
 
 /// 生成 32 位十六进制 nonce（不用于机密性，只用于把决定绑回请求）。
@@ -748,18 +769,55 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let suffix = format!(
-        "tmp-{}-{}",
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = format!(
+        "{}-{}-{}",
         std::process::id(),
-        OffsetDateTime::now_utc().unix_timestamp_nanos()
+        OffsetDateTime::now_utc().unix_timestamp_nanos(),
+        seq
     );
-    let tmp = path.with_extension(suffix);
-    fs::write(&tmp, bytes)?;
-    restrict_permissions(&tmp)?;
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    let tmp = path.with_extension(format!("tmp-{stamp}"));
+    {
+        use std::io::Write;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
     }
-    fs::rename(&tmp, path)
+    if let Err(err) = restrict_permissions(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    // beta2 E5：优先原子替换；Windows 覆盖既有目标时先备份旧文件再替换，失败回滚旧文件，
+    // 避免“先删目标再重命名”留出读取空窗或损坏原有回执。
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) if path.exists() => {
+            let backup = path.with_extension(format!("bak-{stamp}"));
+            if let Err(bak_err) = fs::rename(path, &backup) {
+                let _ = fs::remove_file(&tmp);
+                return Err(bak_err);
+            }
+            match fs::rename(&tmp, path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(rename_err) => {
+                    let _ = fs::rename(&backup, path);
+                    let _ = fs::remove_file(&tmp);
+                    Err(rename_err)
+                }
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(err)
+        }
+    }
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {

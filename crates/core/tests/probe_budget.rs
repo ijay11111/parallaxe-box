@@ -346,6 +346,7 @@ impl Transport for StopOnHttpStatus {
                     request_count: 1,
                     error: None,
                     observed_family: None,
+                    redirect_hops: Vec::new(),
                 }
             } else {
                 std::future::pending().await
@@ -416,9 +417,15 @@ async fn cancellation_stops_queued_hosts_at_global_limit() {
             r
         })
         .collect();
-    let batch = tokio::spawn(run_batch(gate.clone(), requests, fast_budget(), rx));
+    let budget = fast_budget();
+    // beta2 B5：实际 TCP 并发上限受 `tcp_concurrency` 与 `max_concurrency` 共同约束。
+    let expected_limit = budget
+        .tcp_concurrency
+        .min(HARD_LIMITS.max_tcp_concurrency)
+        .min(budget.max_concurrency) as usize;
+    let batch = tokio::spawn(run_batch(gate.clone(), requests, budget, rx));
     tokio::time::timeout(Duration::from_secs(3), async {
-        while gate.started.load(Ordering::SeqCst) < 6 {
+        while gate.started.load(Ordering::SeqCst) < expected_limit {
             gate.changed.notified().await;
         }
     })
@@ -426,7 +433,7 @@ async fn cancellation_stops_queued_hosts_at_global_limit() {
     .unwrap();
     tx.send(true).unwrap();
     assert!(batch.await.unwrap().is_empty());
-    assert_eq!(gate.started.load(Ordering::SeqCst), 6);
+    assert_eq!(gate.started.load(Ordering::SeqCst), expected_limit);
 }
 
 #[tokio::test]

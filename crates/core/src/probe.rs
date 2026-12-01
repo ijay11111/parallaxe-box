@@ -6,14 +6,15 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 
 use tokio::time::Instant;
 
-use crate::contracts::{Attempt, AttemptFamily};
+use crate::contracts::{Attempt, AttemptFamily, RedirectHop};
 use crate::forensics::{detect_local_qos, ObservationPoint, ProbeProtocol};
 use crate::targets::{Budget, HARD_LIMITS};
 
@@ -103,6 +104,8 @@ pub struct FetchOutcome {
     pub error: Option<TransportError>,
     /// 主尝试实际地址族（由传输层在拿到对端后填写）。
     pub observed_family: Option<crate::contracts::ObservedFamily>,
+    /// beta2 B2：有序跳转链（仅在发生重定向时记录；含拦截原因，已脱敏）。
+    pub redirect_hops: Vec<RedirectHop>,
 }
 
 impl FetchOutcome {
@@ -120,6 +123,7 @@ impl FetchOutcome {
             request_count,
             error: Some(error),
             observed_family: None,
+            redirect_hops: Vec::new(),
         }
     }
 
@@ -152,6 +156,8 @@ pub struct HttpTransport {
     proxy: Option<String>,
     /// 逐 host 路径（`Some(proxy)` = 经该代理；`None` = 直连）。由自动探测/PAC 写入。
     routes: HashMap<String, Option<String>>,
+    /// beta2 B3：按精确目标 URL 的路径（优先于 `routes`，覆盖 PAC 同主机不同路径）。
+    url_routes: HashMap<String, Option<String>>,
     local_address: Option<std::net::IpAddr>,
     user_agent: String,
 }
@@ -190,6 +196,7 @@ impl HttpTransport {
             proxy_binding: None,
             proxy,
             routes: HashMap::new(),
+            url_routes: HashMap::new(),
             local_address,
             user_agent: "Parallaxe-Research/0 (signed-out; public page only)".to_string(),
         })
@@ -201,8 +208,17 @@ impl HttpTransport {
         self
     }
 
-    /// 当前 host 实际使用的代理：逐 host 结论优先，其次默认代理。
-    fn proxy_for(&self, host: &str) -> Option<&str> {
+    /// beta2 B3：注入按精确 URL 的分流结果（优先于 `routes`）。
+    pub fn with_url_routes(mut self, url_routes: HashMap<String, Option<String>>) -> Self {
+        self.url_routes = url_routes;
+        self
+    }
+
+    /// 当前请求实际使用的代理：精确 URL 路由优先，其次逐 host 结论，其次默认代理。
+    fn proxy_for(&self, url: &str, host: &str) -> Option<&str> {
+        if let Some(route) = self.url_routes.get(url) {
+            return route.as_deref();
+        }
         match self.routes.get(&host.to_ascii_lowercase()) {
             Some(route) => route.as_deref(),
             None => self.proxy.as_deref(),
@@ -239,7 +255,7 @@ impl HttpTransport {
         peers: &[std::net::SocketAddr],
     ) -> Result<reqwest::Client, String> {
         // 编译特性不含 SOCKS；允许离线描述，但不可将其当 HTTP 代理或静默直连。
-        let route = self.proxy_for(&request.host);
+        let route = self.proxy_for(&request.url, &request.host);
         if route.is_some_and(|uri| uri.starts_with("socks5")) {
             return Err("本构建不支持 SOCKS 传输".into());
         }
@@ -292,7 +308,7 @@ impl HttpTransport {
         let Ok(url) = reqwest::Url::parse(&request.url) else {
             return fail(TransportErrorKind::Other, "POLICY");
         };
-        let route = self.proxy_for(&request.host);
+        let route = self.proxy_for(&request.url, &request.host);
         // HTTP 仅供字面回环地址的本机测试；发行目录始终是 HTTPS。
         let local_test = route.is_none()
             && url.scheme() == "http"
@@ -382,9 +398,11 @@ impl HttpTransport {
         // 受控同域跳转：只有目标注册行显式声明 max_redirects > 0 才跟随。
         // 首跳的 Location 与对端保留用于判定，body/status 取最后一跳；全程无 Cookie、不登录。
         let mut current_url = url.to_string();
+        let mut current_host = request.host.to_ascii_lowercase();
         let mut first_location: Option<String> = None;
         let mut first_peer: Option<std::net::IpAddr> = None;
         let mut attempts: Vec<Attempt> = Vec::new();
+        let mut redirect_hops: Vec<RedirectHop> = Vec::new();
         let mut request_count = 0u64;
         let mut final_status = 0u16;
         let mut final_content_type: Option<String> = None;
@@ -470,39 +488,111 @@ impl HttpTransport {
                     request_sent: true,
                 });
                 let is_redirect = (300..400).contains(&status);
-                // 按目标声明的 max_redirects 跟随跳转（含跨域到 accounts 登录展示页）；
-                // 只跟 HTTPS、不登录、无 Cookie，跳转链记入 attempts。
-                // beta2 B1：每一跳的目的主机必须仍在允许范围内（同主机/子域，
-                // 或内置 Google 目标的官方域族），否则停止并记录拦截原因。
-                let next = location.as_deref().and_then(|loc| {
-                    let joined = reqwest::Url::parse(loc)
-                        .or_else(|_| {
-                            reqwest::Url::parse(&current_url).and_then(|base| base.join(loc))
-                        })
-                        .ok()?;
-                    if joined.scheme() != "https" {
-                        return None;
-                    }
-                    let next_host = joined.host_str()?.to_ascii_lowercase();
-                    if !redirect_host_allowed(
-                        &redirect_origin_id,
-                        &redirect_origin_host,
-                        &next_host,
-                    ) {
-                        return None;
-                    }
-                    Some(joined.to_string())
-                });
                 final_status = status;
                 final_body = body;
                 final_truncated = truncated;
                 if is_redirect {
-                    if let Some(next_url) = next {
-                        if hop < max_hops {
-                            current_url = next_url;
-                            continue;
+                    // beta2 B1 + B2：逐跳校验目的主机、协议与直连解析地址，并记录脱敏跳转链。
+                    let mut loc_host: Option<String> = None;
+                    let mut loc_path: Option<String> = None;
+                    let mut next_target: Option<(String, String)> = None;
+                    let mut blocked_reason: Option<String> = None;
+                    if let Some(loc) = location.as_deref() {
+                        match reqwest::Url::parse(loc).or_else(|_| {
+                            reqwest::Url::parse(&current_url).and_then(|base| base.join(loc))
+                        }) {
+                            Ok(joined) => {
+                                loc_host = joined.host_str().map(|h| h.to_ascii_lowercase());
+                                loc_path = Some(joined.path().to_string());
+                                if joined.scheme() != "https" {
+                                    blocked_reason = Some("REDIRECT_NON_HTTPS".to_string());
+                                } else if !joined.username().is_empty()
+                                    || joined.password().is_some()
+                                {
+                                    blocked_reason = Some("REDIRECT_CREDENTIALS".to_string());
+                                } else if let Some(next_host) = loc_host.clone() {
+                                    if is_private_destination(&next_host) {
+                                        blocked_reason = Some("REDIRECT_PRIVATE_HOST".to_string());
+                                    } else if !redirect_host_allowed(
+                                        &redirect_origin_id,
+                                        &redirect_origin_host,
+                                        &next_host,
+                                    ) {
+                                        blocked_reason = Some("REDIRECT_OUT_OF_SCOPE".to_string());
+                                    } else if hop >= max_hops {
+                                        blocked_reason = Some("REDIRECT_LIMIT_REACHED".to_string());
+                                    } else {
+                                        // 直连且跨主机跳转时，复核新主机的 DNS 解析不落入内网/保留地址。
+                                        let mut dns_ok = true;
+                                        if route.is_none() && next_host != current_host {
+                                            if let Some(port) = joined.port_or_known_default() {
+                                                match tokio::time::timeout_at(
+                                                    deadline,
+                                                    tokio::net::lookup_host((
+                                                        next_host.as_str(),
+                                                        port,
+                                                    )),
+                                                )
+                                                .await
+                                                {
+                                                    Ok(Ok(addrs)) => {
+                                                        if addrs
+                                                            .into_iter()
+                                                            .any(|addr| is_private_ip(addr.ip()))
+                                                        {
+                                                            dns_ok = false;
+                                                            blocked_reason = Some(
+                                                                "REDIRECT_PRIVATE_HOST".to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                    _ => {
+                                                        dns_ok = false;
+                                                        blocked_reason = Some(
+                                                            "REDIRECT_RESOLVE_FAILED".to_string(),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if dns_ok {
+                                            next_target = Some((joined.to_string(), next_host));
+                                        }
+                                    }
+                                } else {
+                                    blocked_reason = Some("REDIRECT_INVALID_LOCATION".to_string());
+                                }
+                            }
+                            Err(_) => {
+                                blocked_reason = Some("REDIRECT_INVALID_LOCATION".to_string());
+                            }
                         }
+                    } else {
+                        blocked_reason = Some("REDIRECT_MISSING_LOCATION".to_string());
                     }
+                    redirect_hops.push(RedirectHop {
+                        hop,
+                        status,
+                        host: current_host.clone(),
+                        location_host: loc_host,
+                        location_path: loc_path,
+                        blocked_reason,
+                    });
+                    if let Some((next_url, next_host)) = next_target {
+                        current_url = next_url;
+                        current_host = next_host;
+                        continue;
+                    }
+                    return Ok(());
+                } else if hop > 0 {
+                    redirect_hops.push(RedirectHop {
+                        hop,
+                        status,
+                        host: current_host.clone(),
+                        location_host: None,
+                        location_path: None,
+                        blocked_reason: None,
+                    });
                 }
                 return Ok(());
             }
@@ -512,6 +602,7 @@ impl HttpTransport {
         if let Err(error) = hop_result {
             let mut outcome = FetchOutcome::failure(error, attempts, request_count);
             outcome.destination = observed(first_peer);
+            outcome.redirect_hops = redirect_hops;
             return outcome;
         }
         let complete = !final_truncated;
@@ -533,6 +624,7 @@ impl HttpTransport {
                     crate::contracts::ObservedFamily::V4
                 }
             }),
+            redirect_hops,
         }
     }
 }
@@ -560,7 +652,7 @@ impl Transport for HttpTransport {
             let deadline = Instant::now()
                 + Duration::from_millis(base_timeout.saturating_add(redirect_budget));
             // IPv6/自动族：最多等 8s 就切 IPv4，避免“IPv6 假死”吃满整个单请求预算。
-            let primary_deadline = if self.proxy_for(&request.host).is_none()
+            let primary_deadline = if self.proxy_for(&request.url, &request.host).is_none()
                 && request.family != AttemptFamily::V4
             {
                 deadline
@@ -580,7 +672,7 @@ impl Transport for HttpTransport {
                         | TransportErrorKind::Timeout
                 ) || error.stage == "TCP"
             });
-            let can_retry = self.proxy_for(&request.host).is_none()
+            let can_retry = self.proxy_for(&request.url, &request.host).is_none()
                 && matches!(request.family, AttemptFamily::V6 | AttemptFamily::Auto)
                 && failed
                 && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(50);
@@ -675,11 +767,25 @@ impl QosControl {
         finding.markers
     }
 }
+/// beta2 C1：批执行实时进度事件（只在任务真正获得并发槽开始执行与完成时发出）。
+pub(crate) enum BatchEvent {
+    Started {
+        targets: Vec<String>,
+    },
+    Finished {
+        targets: Vec<(String, bool)>,
+        outcome: Box<FetchOutcome>,
+        markers: Vec<String>,
+    },
+}
+
 pub(crate) struct BatchOutcome {
     pub items: Vec<(String, FetchOutcome, Vec<String>)>,
     pub timed_out: bool,
     /// 任一请求返回 HTTP 403/429 后，批次立即停止启动新请求。
     pub stopped_for_http: bool,
+    /// beta2 C4：已真正开始执行但因取消/超时/停发在途中中止的 owner 目标集合（计入已发请求数）。
+    pub aborted_owner_targets: std::collections::HashSet<String>,
 }
 
 /// 并发执行一组已准入请求；全局 ≤6、单主机 ≤2（受 profile 进一步收紧）。
@@ -689,16 +795,23 @@ pub async fn run_batch(
     budget: Budget,
     cancel: watch::Receiver<bool>,
 ) -> Vec<(String, FetchOutcome)> {
-    run_batch_checked(transport, requests, budget, cancel, QosControl::default())
-        .await
-        .map(|batch| {
-            batch
-                .items
-                .into_iter()
-                .map(|(id, out, _)| (id, out))
-                .collect()
-        })
-        .unwrap_or_default()
+    run_batch_checked(
+        transport,
+        requests,
+        budget,
+        cancel,
+        QosControl::default(),
+        None,
+    )
+    .await
+    .map(|batch| {
+        batch
+            .items
+            .into_iter()
+            .map(|(id, out, _)| (id, out))
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 pub(crate) async fn run_batch_checked(
@@ -707,10 +820,16 @@ pub(crate) async fn run_batch_checked(
     budget: Budget,
     cancel: watch::Receiver<bool>,
     qos: QosControl,
+    progress_tx: Option<mpsc::UnboundedSender<BatchEvent>>,
 ) -> Result<BatchOutcome, crate::targets::ConfigError> {
     let global_limit = budget.max_concurrency.min(HARD_LIMITS.max_concurrency);
     let per_host = budget.per_host.min(HARD_LIMITS.per_host).min(global_limit);
-    if per_host == 0 {
+    // beta2 B5：TCP 并发上限（`budget.tcp_concurrency`）实际约束执行端，与预览口径一致。
+    let tcp_limit = budget
+        .tcp_concurrency
+        .min(HARD_LIMITS.max_tcp_concurrency)
+        .min(global_limit);
+    if per_host == 0 || tcp_limit == 0 {
         return Err(crate::targets::ConfigError::field(
             "budget",
             "并发上限不能为零",
@@ -727,12 +846,18 @@ pub(crate) async fn run_batch_checked(
     let start = Instant::now();
     let slots = crate::schedule::plan_slots(&requests, &budget);
     let global = Arc::new(Semaphore::new(global_limit as usize));
+    let tcp_slot = Arc::new(Semaphore::new(tcp_limit as usize));
+    let udp_slot = Arc::new(Semaphore::new(
+        budget
+            .udp_quic_concurrency
+            .clamp(1, HARD_LIMITS.max_udp_quic_concurrency) as usize,
+    ));
     let (http_stop_tx, http_stop_rx) = watch::channel(false);
     let mut hosts = HashMap::new();
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    let mut tasks = tokio::task::JoinSet::new();
-    let udp_slot = Arc::new(Semaphore::new(1));
+    let mut owner_requests: Vec<(usize, FetchRequest, u64, Option<String>)> = Vec::new();
+    let mut group_members: HashMap<usize, Vec<(String, bool)>> = HashMap::new();
     for (position, request) in requests.into_iter().enumerate() {
         let offset_ms = slots
             .get(position)
@@ -744,22 +869,37 @@ pub(crate) async fn run_batch_checked(
         let index = *seen.entry(key).or_insert(next);
         let owner = index == next;
         order.push((request.target_id.clone(), index, owner));
-        if !owner {
-            continue;
+        group_members
+            .entry(index)
+            .or_default()
+            .push((request.target_id.clone(), owner));
+        if owner {
+            owner_requests.push((index, request, offset_ms, airport));
         }
+    }
+
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut started_flags: HashMap<usize, Arc<AtomicBool>> = HashMap::new();
+    for (index, request, offset_ms, airport) in owner_requests {
         let host = Arc::clone(
             hosts
                 .entry(request.host.to_ascii_lowercase())
                 .or_insert_with(|| Arc::new(Semaphore::new(per_host as usize))),
         );
         let global = Arc::clone(&global);
+        let tcp_slot = Arc::clone(&tcp_slot);
+        let udp_slot = Arc::clone(&udp_slot);
         let transport = Arc::clone(&transport);
         let mut cancel = cancel.clone();
+        let cancel_state = cancel.clone();
         let http_stop_tx = http_stop_tx.clone();
         let mut http_stop_wait = http_stop_rx.clone();
         let http_stop_state = http_stop_rx.clone();
-        let udp_slot = udp_slot.clone();
         let qos = qos.clone();
+        let progress_tx = progress_tx.clone();
+        let members = group_members.get(&index).cloned().unwrap_or_default();
+        let started_flag = Arc::new(AtomicBool::new(false));
+        started_flags.insert(index, Arc::clone(&started_flag));
         tasks.spawn(async move {
             // 发送时刻由统一调度器分配；任务本身不 sleep 决定间隔。
             let slot = start + Duration::from_millis(offset_ms);
@@ -770,21 +910,32 @@ pub(crate) async fn run_batch_checked(
                 _ = tokio::time::sleep_until(deadline) => (index, None, true),
                 outcome = async {
                     tokio::time::sleep_until(slot).await;
-                    if *http_stop_state.borrow() {
+                    if *cancel_state.borrow() || *http_stop_state.borrow() {
                         return None;
                     }
                     let protocol = request.protocol;
                     let udp = protocol == ProbeProtocol::UdpQuic;
-                    let _udp = if udp { Some(udp_slot.acquire().await.ok()?) } else { None };
+                    let _proto = if udp {
+                        udp_slot.acquire().await.ok()?
+                    } else {
+                        tcp_slot.acquire().await.ok()?
+                    };
                     let mut pause = qos.subscribe();
                     loop {
                         if udp { pause.wait_for(|paused| !paused).await.ok()?; }
                         let _host = host.acquire().await.ok()?;
                         let _global = global.acquire().await.ok()?;
-                        if *http_stop_state.borrow() {
+                        if *cancel_state.borrow() || *http_stop_state.borrow() {
                             return None;
                         }
                         if udp && *pause.borrow() { continue; }
+                        // beta2 C1/C4：仅在真正获得全部并发槽并即将发起传输时登记“已开始”。
+                        started_flag.store(true, Ordering::SeqCst);
+                        if let Some(tx) = &progress_tx {
+                            let _ = tx.send(BatchEvent::Started {
+                                targets: members.iter().map(|(id, _)| id.clone()).collect(),
+                            });
+                        }
                         let outcome = transport.fetch(request).await;
                         if matches!(outcome.status, Some(403 | 429)) {
                             http_stop_tx.send_replace(true);
@@ -797,6 +948,13 @@ pub(crate) async fn run_batch_checked(
                             timed_out: outcome.error.as_ref().is_some_and(|e| e.kind == TransportErrorKind::Timeout),
                             first_byte_ms: outcome.attempts.first().and_then(|a| a.first_byte_ms),
                         });
+                        if let Some(tx) = &progress_tx {
+                            let _ = tx.send(BatchEvent::Finished {
+                                targets: members.clone(),
+                                outcome: Box::new(outcome.clone()),
+                                markers: markers.clone(),
+                            });
+                        }
                         break Some((outcome, markers));
                     }
                 } => (index, outcome, false),
@@ -811,6 +969,19 @@ pub(crate) async fn run_batch_checked(
         timed_out |= expired;
         if let Some(outcome) = outcome {
             completed.insert(index, outcome);
+        }
+    }
+    let mut aborted_owner_targets = std::collections::HashSet::new();
+    for (index, members) in &group_members {
+        let did_start = started_flags
+            .get(index)
+            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        if did_start {
+            for (target_id, is_owner) in members {
+                if *is_owner && !completed.contains_key(index) {
+                    aborted_owner_targets.insert(target_id.clone());
+                }
+            }
         }
     }
     // 逆序分发：消费者保留同一样本，只由所有者记账；唯一请求直接移动大正文。
@@ -834,6 +1005,7 @@ pub(crate) async fn run_batch_checked(
         items: results,
         timed_out,
         stopped_for_http,
+        aborted_owner_targets,
     })
 }
 

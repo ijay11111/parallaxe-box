@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
@@ -511,16 +511,7 @@ pub fn read_import_text_file(
     }
 }
 
-/// 自动清理临时解压目录的 RAII 守卫。
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// 从本地 `.zip` 导入包安全解压至临时目录并解析为统一 `ImportBundle`。
+/// 从本地 `.zip` 导入包安全在内存中解压并解析为统一 `ImportBundle`。
 ///
 /// 安全检查：
 /// 1. 拒绝网络共享路径与单包超 10 MiB；
@@ -574,28 +565,27 @@ pub fn parse_import_zip_bytes(bytes: &[u8]) -> Result<ImportBundle, ConfigError>
         return Err(ConfigError::field("zip", "ZIP 导入包内未包含任何有效文件"));
     }
 
-    // 落地至独立临时目录校验后再读取（满足临时目录安全解压约定，函数结束自动清除）
-    let temp_dir = std::env::temp_dir().join(format!(
-        "parallaxe-import-{}-{}",
-        std::process::id(),
-        time::OffsetDateTime::now_utc().unix_timestamp_nanos()
-    ));
-    std::fs::create_dir_all(&temp_dir)
-        .map_err(|e| ConfigError::Io(format!("无法创建临时解压目录：{e}")))?;
-    let _guard = TempDirGuard(temp_dir.clone());
+    // beta2 D5：全部角色文件直接在内存中有界解析，避免临时目录命名冲突与失败残留。
+    let read_role_utf8 = |role: &str| -> Result<Option<&str>, ConfigError> {
+        let Some(data) = extracted.get(role) else {
+            return Ok(None);
+        };
+        if data.len() as u64 > MAX_TEXT_FILE_BYTES {
+            return Err(ConfigError::field(
+                "zip.entry",
+                format!(
+                    "ZIP 条目 '{role}' 超过 {} MiB 单文件上限",
+                    MAX_TEXT_FILE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
+        let text = std::str::from_utf8(data)
+            .map_err(|e| ConfigError::Parse(format!("读取 {role} 失败（非 UTF-8）：{e}")))?;
+        Ok(Some(text))
+    };
 
-    let mut files_by_role: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (canonical_name, data) in extracted {
-        let out_path = temp_dir.join(&canonical_name);
-        std::fs::write(&out_path, &data)
-            .map_err(|e| ConfigError::Io(format!("写入临时解包文件失败：{e}")))?;
-        files_by_role.insert(canonical_name, out_path);
-    }
-
-    let mut bundle = if let Some(manifest_path) = files_by_role.get("manifest.json") {
-        let text = std::fs::read_to_string(manifest_path)
-            .map_err(|e| ConfigError::Parse(format!("读取 manifest.json 失败：{e}")))?;
-        let mut b = parse_import_bundle_json(&text)?;
+    let mut bundle = if let Some(text) = read_role_utf8("manifest.json")? {
+        let mut b = parse_import_bundle_json(text)?;
         b.source = ImportSource::ZipBundle;
         b
     } else {
@@ -603,10 +593,8 @@ pub fn parse_import_zip_bytes(bytes: &[u8]) -> Result<ImportBundle, ConfigError>
     };
 
     // 可选 rules.toml：与 signal-rules.toml [[rules]] 同格式
-    if let Some(rules_path) = files_by_role.get("rules.toml") {
-        let text = std::fs::read_to_string(rules_path)
-            .map_err(|e| ConfigError::Parse(format!("读取 rules.toml 失败：{e}")))?;
-        let parsed_rules = parse_rules_toml_standalone(&text)?;
+    if let Some(text) = read_role_utf8("rules.toml")? {
+        let parsed_rules = parse_rules_toml_standalone(text)?;
         bundle.rules.extend(parsed_rules);
     }
 
@@ -614,10 +602,8 @@ pub fn parse_import_zip_bytes(bytes: &[u8]) -> Result<ImportBundle, ConfigError>
     // 同一导入包同时提供多种目标文件时，`targets.json` 为权威格式，
     // 不再把 txt/md/csv 的同一批目标重复追加（避免 107 条变 214 条）。
     let mut json_targets_loaded = false;
-    if let Some(tjson_path) = files_by_role.get("targets.json") {
-        let text = std::fs::read_to_string(tjson_path)
-            .map_err(|e| ConfigError::Parse(format!("读取 targets.json 失败：{e}")))?;
-        let raw: serde_json::Value = serde_json::from_str(&text)
+    if let Some(text) = read_role_utf8("targets.json")? {
+        let raw: serde_json::Value = serde_json::from_str(text)
             .map_err(|e| ConfigError::Parse(format!("targets.json 解析失败：{e}")))?;
         reject_forbidden_json_keys(&raw, "targets.json")?;
         let list: Vec<ImportTargetEntry> = if raw.is_array() {
@@ -638,10 +624,8 @@ pub fn parse_import_zip_bytes(bytes: &[u8]) -> Result<ImportBundle, ConfigError>
 
     if !json_targets_loaded {
         for text_key in ["targets.txt", "targets.md", "targets.csv"] {
-            if let Some(tpath) = files_by_role.get(text_key) {
-                let text = std::fs::read_to_string(tpath)
-                    .map_err(|e| ConfigError::Parse(format!("读取 {text_key} 失败：{e}")))?;
-                let sub = parse_import_text(&text, &[], false)?;
+            if let Some(text) = read_role_utf8(text_key)? {
+                let sub = parse_import_text(text, &[], false)?;
                 bundle.targets.extend(sub.targets);
             }
         }
@@ -661,10 +645,8 @@ pub fn parse_import_zip_bytes(bytes: &[u8]) -> Result<ImportBundle, ConfigError>
     });
 
     // 可选 README.md（只读展示，不执行）
-    if let Some(readme_path) = files_by_role.get("readme.md") {
-        let text = std::fs::read_to_string(readme_path)
-            .map_err(|e| ConfigError::Parse(format!("读取 README.md 失败：{e}")))?;
-        bundle.readme = Some(text);
+    if let Some(text) = read_role_utf8("readme.md")? {
+        bundle.readme = Some(text.to_string());
     }
 
     if bundle.targets.is_empty() && bundle.rules.is_empty() {
@@ -902,6 +884,15 @@ fn extract_zip_entries_safe(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, C
                 format!("ZIP 包含重复的白名单文件：{canonical_name}"),
             ));
         }
+        if uncomp_size > MAX_TEXT_FILE_BYTES {
+            return Err(ConfigError::field(
+                "zip.entry",
+                format!(
+                    "ZIP 条目 '{canonical_name}' 声明大小超过 {} MiB 单文件上限",
+                    MAX_TEXT_FILE_BYTES / (1024 * 1024)
+                ),
+            ));
+        }
         if total_extracted.saturating_add(uncomp_size) > MAX_ZIP_EXTRACTED_BYTES {
             return Err(ConfigError::field(
                 "zip",
@@ -928,7 +919,9 @@ fn extract_zip_entries_safe(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, C
             .get(data_start..data_end)
             .ok_or_else(|| ConfigError::Parse("ZIP 压缩数据越界".to_string()))?;
 
-        let remaining_budget = MAX_ZIP_EXTRACTED_BYTES.saturating_sub(total_extracted);
+        let remaining_budget = MAX_ZIP_EXTRACTED_BYTES
+            .saturating_sub(total_extracted)
+            .min(MAX_TEXT_FILE_BYTES);
         let decoded = match method {
             0 => {
                 if comp_slice.len() as u64 > remaining_budget {

@@ -39,6 +39,7 @@ fn sample_report() -> Report {
         transport: parallaxe_core::TransportLayerResult {
             attempts: Vec::new(),
             path_diagnostic: Some("SYSTEM_PATH".to_string()),
+            redirect_hops: Vec::new(),
         },
         service_observed: parallaxe_core::ServiceObserved {
             surface: "search".to_string(),

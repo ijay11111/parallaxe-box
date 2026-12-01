@@ -322,16 +322,23 @@ impl Runtime {
 pub fn read_directory(dir: &std::path::Path) -> Result<(Vec<u8>, Manifest), String> {
     use std::io::Read;
     let path = dir.join("manifest.json");
-    let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_file() || metadata.len() > MAX_MANIFEST_BYTES as u64 {
+    // beta2 D5：先拒绝符号链接，再以单个打开句柄完成类型、大小与内容读取（消除 TOCTOU）。
+    let sym = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
         return Err("invalid manifest file".into());
     }
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|e| e.to_string())?
-        .take(MAX_MANIFEST_BYTES as u64 + 1)
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BYTES as u64 {
+        return Err("invalid manifest file".into());
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MANIFEST_BYTES));
+    file.take(MAX_MANIFEST_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err("invalid manifest file".into());
+    }
     let manifest = Manifest::parse(&bytes)?;
     Ok((bytes, manifest))
 }

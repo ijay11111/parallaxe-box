@@ -68,7 +68,7 @@ impl AiBridgeHost {
     pub fn publish_status(&mut self, autonomous: bool, imported_targets: &[String], force: bool) {
         let due = self
             .last_status
-            .map_or(true, |at| at.elapsed() >= STATUS_REFRESH);
+            .is_none_or(|at| at.elapsed() >= STATUS_REFRESH);
         if !force && !due {
             return;
         }
@@ -89,9 +89,7 @@ impl AiBridgeHost {
 
     /// 返回新到达、且未被本宿主处理的请求（每个请求只返回一次）。
     pub fn poll_requests(&mut self, force: bool) -> Vec<BridgeRequest> {
-        let due = self
-            .last_poll
-            .map_or(true, |at| at.elapsed() >= REQUEST_POLL);
+        let due = self.last_poll.is_none_or(|at| at.elapsed() >= REQUEST_POLL);
         if !force && !due {
             return Vec::new();
         }
@@ -108,9 +106,7 @@ impl AiBridgeHost {
 
     /// 只取一个待处理请求（GUI 单活动运行：其余请求留在队列，TTL 到期自然过期）。
     pub fn take_first_request(&mut self, force: bool) -> Option<BridgeRequest> {
-        let due = self
-            .last_poll
-            .map_or(true, |at| at.elapsed() >= REQUEST_POLL);
+        let due = self.last_poll.is_none_or(|at| at.elapsed() >= REQUEST_POLL);
         if !force && !due {
             return None;
         }
@@ -183,7 +179,7 @@ impl AiBridgeHost {
     pub fn take_disable_requests(&mut self, force: bool) -> Vec<Option<String>> {
         let due = self
             .last_control
-            .map_or(true, |at| at.elapsed() >= STATUS_REFRESH);
+            .is_none_or(|at| at.elapsed() >= STATUS_REFRESH);
         if !force && !due {
             return Vec::new();
         }

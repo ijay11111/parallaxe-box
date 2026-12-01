@@ -34,6 +34,7 @@ fn result(reg: &Registry, id: &str, sample: &Sample, store: &dyn FreshnessStore)
         request_count: u64::from(sample.status.is_some()),
         error: None,
         observed_family: sample.observed_family,
+        redirect_hops: sample.redirect_hops.clone(),
     };
     verdict::decide(VerdictInput {
         registry: reg,

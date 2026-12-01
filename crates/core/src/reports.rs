@@ -68,6 +68,85 @@ pub fn to_json(report: &Report) -> String {
     serde_json::to_string_pretty(report).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// 外部导入报告 JSON 的大小上限（16 MiB，beta2 D4）。
+pub const MAX_IMPORTED_REPORT_BYTES: usize = 16 * 1024 * 1024;
+/// 外部导入报告允许的最大结果行数（beta2 D4）。
+pub const MAX_IMPORTED_REPORT_RESULTS: usize = 1024;
+
+/// beta2 D3：公开报告/事件统一 URL 脱敏——去除凭据、查询参数与片段，仅保留 scheme + host[:port] + path。
+pub fn sanitize_url_for_public(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return raw.to_string();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    parsed.to_string()
+}
+
+/// beta2 D3：统一脱敏投影——关闭原始 IP 展示，清除本机代理端点，并对公开证据中的 URL 字段去查询/凭据。
+pub fn sanitize_report(mut report: Report) -> Report {
+    for row in &mut report.results {
+        row.destination.set_show_ip(false);
+        row.path.proxy_ref = None;
+        if let Some(reason) = row.path.reason.as_mut() {
+            if reason.contains("http://") || reason.contains("https://") {
+                *reason = "代理路径（已脱敏）".to_string();
+            }
+        }
+        for ev in &mut row.evidence {
+            if ev.source_ref.starts_with("http://") || ev.source_ref.starts_with("https://") {
+                ev.source_ref = sanitize_url_for_public(&ev.source_ref);
+            }
+        }
+    }
+    report
+}
+
+/// beta2 D4：校验外部导入的报告 JSON（版本、大小、时间戳与结构），并剥离不可信的预置处置计划。
+/// 调用方在生成/导出 Guard 规则前必须使用本机可信目录与当前日期重新计算闭包。
+pub fn validate_imported_report(raw: &str) -> Result<Report, String> {
+    if raw.len() > MAX_IMPORTED_REPORT_BYTES {
+        return Err(format!(
+            "报告体超过上限（最大 {} MiB）",
+            MAX_IMPORTED_REPORT_BYTES / (1024 * 1024)
+        ));
+    }
+    let mut report: Report =
+        serde_json::from_str(raw).map_err(|err| format!("报告 JSON 解析失败：{err}"))?;
+    if report.schema != crate::contracts::REPORT_SCHEMA {
+        return Err(format!(
+            "不支持的报告 schema：{}（仅接受 {}）",
+            report.schema,
+            crate::contracts::REPORT_SCHEMA
+        ));
+    }
+    if report.run_id.trim().is_empty() {
+        return Err("报告缺少有效的 run_id".to_string());
+    }
+    if time::OffsetDateTime::parse(
+        &report.generated_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .is_err()
+    {
+        return Err("报告 generated_at 不是合法的 RFC3339 时间格式".to_string());
+    }
+    if report.results.len() > MAX_IMPORTED_REPORT_RESULTS {
+        return Err(format!(
+            "报告结果数量超过上限（最大 {} 项）",
+            MAX_IMPORTED_REPORT_RESULTS
+        ));
+    }
+    // 绝不直接信任外部报告中携带的处置计划，清空后强制由本机可信目录重算。
+    report.plans.clear();
+    Ok(sanitize_report(report))
+}
+
 /// 一行一个事件对象。
 pub fn to_jsonl(events: &[crate::contracts::Event]) -> String {
     let mut out = String::new();

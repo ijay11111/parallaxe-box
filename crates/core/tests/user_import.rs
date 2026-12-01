@@ -62,6 +62,7 @@ impl Transport for CountingMockTransport {
                 request_count: 1,
                 error: None,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             }
         })
     }

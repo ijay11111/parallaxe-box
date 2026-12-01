@@ -349,6 +349,63 @@ pub fn analyze_with_ip(
     }
 }
 
+/// beta2 C5：受限范围链路投影——历史报告仅用于为显式选中的 `target_ids` 补充既有证据，
+/// 绝不把未选中的历史目标纳入待查行，防止系统 DNS 解析意外扩大查询范围。
+pub fn analyze_scoped(
+    registry: &Registry,
+    report: &Report,
+    target_ids: &[String],
+    generated_at: String,
+    show_ip: bool,
+) -> LinkReport {
+    if target_ids.is_empty() {
+        return analyze_with_ip(registry, report, generated_at, show_ip);
+    }
+    let wanted: std::collections::HashSet<&str> = target_ids.iter().map(String::as_str).collect();
+    let mut rows = BTreeMap::new();
+    let mut scoped_http_requests = 0u64;
+    for result in &report.results {
+        if wanted.contains(result.target.as_str()) {
+            scoped_http_requests += result.request_count;
+            rows.entry(result.target.clone())
+                .or_insert_with(|| row_from_result(registry, result, show_ip));
+        }
+    }
+    for item in report
+        .coverage
+        .uncovered
+        .iter()
+        .filter(|item| item.selected && wanted.contains(item.target.as_str()))
+    {
+        rows.entry(item.target.clone())
+            .or_insert_with(|| empty_row(registry, &item.target, &item.reason));
+    }
+    for id in target_ids {
+        rows.entry(id.clone())
+            .or_insert_with(|| empty_row(registry, id, "NO_PRIOR_OBSERVATION"));
+    }
+    let path = network::observe_local_path();
+    LinkReport {
+        schema: LINK_SCHEMA.to_string(),
+        generated_at,
+        source: match report.mode {
+            crate::contracts::Mode::Fixture => "FIXTURE".to_string(),
+            crate::contracts::Mode::Online => "PRIOR_RUN".to_string(),
+        },
+        source_run_id: Some(report.run_id.clone()),
+        rows: rows.into_values().collect(),
+        capabilities: capabilities(),
+        local_path: LinkLocalPath {
+            via_tun: path.via_tun,
+            interface_alias: path.interface_alias,
+            note: "只观察接口存在性，不证明本次请求经过该接口；不修改系统路径".to_string(),
+        },
+        dns_query_count: 0,
+        http_request_count: scoped_http_requests,
+        limitations: limitations(),
+    }
+}
+
 /// 空选择快照：只为用户显式选择的目录目标生成“未观察”行，零发包。
 pub fn analyze_selection(
     registry: &Registry,

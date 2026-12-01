@@ -45,6 +45,7 @@ impl Transport for SlowTransport {
                 request_count: if request.method == "GET" { 1 } else { 0 },
                 error: None,
                 observed_family: Some(ObservedFamily::V4),
+                redirect_hops: Vec::new(),
             }
         })
     }

@@ -111,6 +111,7 @@ fn empty_notes_are_omitted_for_backward_compatibility() {
         transport: parallaxe_core::TransportLayerResult {
             attempts: Vec::new(),
             path_diagnostic: None,
+            redirect_hops: Vec::new(),
         },
         service_observed: parallaxe_core::ServiceObserved {
             surface: "synthetic".to_string(),

@@ -263,6 +263,15 @@ pub fn decide(input: VerdictInput<'_>) -> ResultRecord {
         if outcome.truncated && !markers.contains(&"TRUNCATED".to_string()) {
             markers.push("TRUNCATED".to_string());
         }
+        if outcome.redirect_hops.iter().any(|hop| {
+            matches!(
+                hop.blocked_reason.as_deref(),
+                Some("REDIRECT_OUT_OF_SCOPE" | "REDIRECT_PRIVATE_HOST" | "REDIRECT_NON_HTTPS")
+            )
+        }) && !markers.contains(&"REDIRECT_BLOCKED".to_string())
+        {
+            markers.push("REDIRECT_BLOCKED".to_string());
+        }
         markers
     };
 
@@ -320,6 +329,7 @@ pub fn decide(input: VerdictInput<'_>) -> ResultRecord {
         transport: TransportLayerResult {
             attempts: outcome.attempts.clone(),
             path_diagnostic: Some(path_diagnostic.as_str().to_string()),
+            redirect_hops: outcome.redirect_hops.clone(),
         },
         service_observed: ServiceObserved {
             surface: target.raw.surface.clone(),

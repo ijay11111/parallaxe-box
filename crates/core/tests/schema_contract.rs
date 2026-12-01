@@ -213,6 +213,7 @@ fn csv_is_formula_safe_and_html_is_offline() {
         transport: parallaxe_core::TransportLayerResult {
             attempts: Vec::new(),
             path_diagnostic: Some("SYSTEM_PATH".to_string()),
+            redirect_hops: Vec::new(),
         },
         service_observed: parallaxe_core::ServiceObserved {
             surface: "<script>alert(1)</script>".to_string(),

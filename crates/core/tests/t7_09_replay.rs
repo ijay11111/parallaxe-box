@@ -33,6 +33,7 @@ fn result(target: &str, state: State) -> ResultRecord {
         transport: TransportLayerResult {
             attempts: Vec::new(),
             path_diagnostic: None,
+            redirect_hops: Vec::new(),
         },
         service_observed: ServiceObserved {
             surface: "fixture".to_string(),

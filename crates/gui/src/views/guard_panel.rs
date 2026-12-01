@@ -1226,23 +1226,13 @@ fn render_export_bundle_body(
         });
 }
 
-/// Writes exported rule artifacts strictly into an existing directory explicitly selected by the user.
-/// Never silently creates arbitrary fallback paths.
+/// Writes exported rule artifacts atomically with backup rollback into an existing user-chosen directory.
+/// Never deletes pre-existing user files or creates arbitrary fallback paths.
 fn write_export_bundle_to_chosen_dir(
     dir: &std::path::Path,
     bundle: &guard_export::ExportBundle,
 ) -> Result<usize, String> {
-    if !dir.is_dir() {
-        return Err(format!("所选目录不存在或不可访问：{}", dir.display()));
-    }
-    let mut written = 0;
-    for artifact in &bundle.artifacts {
-        let target = dir.join(&artifact.name);
-        std::fs::write(&target, &artifact.content)
-            .map_err(|e| format!("写入 {} 失败：{e}", artifact.name))?;
-        written += 1;
-    }
-    Ok(written)
+    guard_export::write_bundle_atomic(dir, bundle).map(|written| written.len())
 }
 
 fn render_sysblock_modal(

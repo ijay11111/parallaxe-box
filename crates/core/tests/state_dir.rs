@@ -133,10 +133,11 @@ fn reserved_temp_file_is_never_truncated() {
     let store = DirStore::open(&dir).unwrap();
     let temp = dir.join("freshness-v1.json.tmp");
     fs::write(&temp, "sentinel").unwrap();
+    // beta2 E3：唯一临时文件绝不打开/截断预存 `.tmp` 文件，同时允许状态写入继续成功。
     store.hit(&parts(), OffsetDateTime::now_utc());
-    assert!(store.error().is_some());
+    assert!(store.error().is_none(), "{:?}", store.error());
     assert_eq!(fs::read_to_string(temp).unwrap(), "sentinel");
-    assert!(!dir.join("freshness-v1.json").exists());
+    assert!(dir.join("freshness-v1.json").exists());
     drop(store);
     fs::remove_dir_all(dir).unwrap();
 }

@@ -2063,7 +2063,7 @@ fn render_gate_header_card(
                     .filter(|m| {
                         view.inventory_group_filter
                             .as_deref()
-                            .map_or(true, |g| m.user_group == g)
+                            .is_none_or(|g| m.user_group == g)
                     })
                     .map(|m| m.id.clone())
                     .collect();
@@ -2170,7 +2170,7 @@ fn render_online_session_confirm_modal(
             .filter(|m| {
                 view.inventory_group_filter
                     .as_deref()
-                    .map_or(true, |g| m.user_group == g)
+                    .is_none_or(|g| m.user_group == g)
             })
             .collect()
     } else {

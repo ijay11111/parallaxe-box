@@ -279,20 +279,58 @@ impl DirStore {
     }
 
     fn persist(&self, state: &StateFile) -> Result<(), String> {
-        let temp = self.dir.join("freshness-v1.json.tmp");
-        // 不打开或截断预先存在的临时文件（包括硬链接）。
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)
-            .map_err(|_| "状态临时文件冲突或不可写".to_string())?;
-        let payload = serde_json::to_vec_pretty(state).map_err(|_| "状态序列化失败".to_string())?;
-        file.write_all(&payload)
-            .map_err(|_| "状态写入失败".to_string())?;
-        file.sync_all().map_err(|_| "状态同步失败".to_string())?;
-        drop(file);
-        std::fs::rename(&temp, self.file()).map_err(|_| "状态原子替换失败".to_string())?;
-        Ok(())
+        static STATE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stamp = format!(
+            "{}-{}-{}",
+            std::process::id(),
+            OffsetDateTime::now_utc().unix_timestamp_nanos(),
+            STATE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        // beta2 E3：使用唯一临时文件名，避免上次中断残留 `.tmp` 导致后续永久冲突。
+        let temp = self.dir.join(format!("freshness-v1.tmp-{stamp}"));
+        let write_res = (|| -> Result<(), String> {
+            let mut file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)
+                .map_err(|_| "状态临时文件冲突或不可写".to_string())?;
+            let payload =
+                serde_json::to_vec_pretty(state).map_err(|_| "状态序列化失败".to_string())?;
+            file.write_all(&payload)
+                .map_err(|_| "状态写入失败".to_string())?;
+            file.sync_all().map_err(|_| "状态同步失败".to_string())?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&temp);
+            return Err(err);
+        }
+        let target = self.file();
+        match std::fs::rename(&temp, &target) {
+            Ok(()) => Ok(()),
+            Err(_) if target.exists() => {
+                let bak = self.dir.join(format!("freshness-v1.bak-{stamp}"));
+                if std::fs::rename(&target, &bak).is_err() {
+                    let _ = std::fs::remove_file(&temp);
+                    return Err("状态原文件备份失败".to_string());
+                }
+                match std::fs::rename(&temp, &target) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&bak);
+                        Ok(())
+                    }
+                    Err(_) => {
+                        let _ = std::fs::rename(&bak, &target);
+                        let _ = std::fs::remove_file(&temp);
+                        Err("状态原子替换失败".to_string())
+                    }
+                }
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&temp);
+                Err("状态原子替换失败".to_string())
+            }
+        }
     }
 
     fn update<F>(&self, parts: &StaleKeyParts<'_>, now: OffsetDateTime, apply: F) -> Freshness

@@ -2,7 +2,7 @@
 //!
 //! 九个操作全部投影共享 core；无 shell、无任意 URL/代理控制、无 apply。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde_json::{json, Value};
@@ -39,6 +39,12 @@ const OPERATIONS: [&str; 13] = [
 /// 协议版本：v1 的 9 个只读操作不变；v2 追加任务 A 的 4 个 AI 授权/取回操作。
 const PROTOCOL_VERSION: u8 = 2;
 
+/// beta2 E6：单行 NDJSON 字节上限（1 MiB）、会话历史与待办保留上限。
+pub const MAX_NDJSON_LINE_BYTES: usize = 1024 * 1024;
+pub const MAX_SESSION_RUNS: usize = 64;
+pub const MAX_AI_PENDING: usize = 32;
+pub const MAX_AI_RECEIPTS: usize = 32;
+
 struct RunRecord {
     report: Report,
     /// 已完成运行的事件快照；阶段 2 的 export 只用报告，保留以便 GUI/重放。
@@ -48,12 +54,18 @@ struct RunRecord {
 
 struct Session {
     runs: HashMap<String, RunRecord>,
+    run_order: VecDeque<String>,
+    run_seq: u64,
     /// 活动运行（本阶段运行同步完成，保留字段以表达 max_active_runs=1 的语义）。
     active: Option<String>,
     /// AI 授权桥（文件级、无监听端口；路径由 `PARALLAXE_AI_BRIDGE_DIR` 或系统临时目录决定）。
     bridge: BridgePaths,
-    /// 本会话内由 agent 提交、尚未取回结果的请求。
+    /// 本会话内由 agent 提交、尚未取回结果的请求（有界保留，终态后移除）。
     ai_pending: HashMap<String, BridgeRequest>,
+    ai_pending_order: VecDeque<String>,
+    /// 已完结 AI 请求的小回执（避免重复查询报错，同时释放待办占用）。
+    ai_receipts: HashMap<String, Value>,
+    ai_receipt_order: VecDeque<String>,
     /// agent 自主关闭过自主检测后，即使 GUI 状态文件暂时滞后也不再按自主模式提交。
     ai_revoked: bool,
 }
@@ -62,9 +74,14 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             runs: HashMap::new(),
+            run_order: VecDeque::new(),
+            run_seq: 0,
             active: None,
             bridge: BridgePaths::resolve(),
             ai_pending: HashMap::new(),
+            ai_pending_order: VecDeque::new(),
+            ai_receipts: HashMap::new(),
+            ai_receipt_order: VecDeque::new(),
             ai_revoked: false,
         }
     }
@@ -72,19 +89,61 @@ impl Default for Session {
 
 impl Session {
     fn next_run_id(&mut self, prefix: &str) -> String {
-        // 会话内追加序号，即使时钟同刻或回拨也不覆盖旧运行。
+        // 会话内单调递增序号，即使淘汰旧记录或时钟回拨也不碰撞。
+        self.run_seq = self.run_seq.saturating_add(1);
         format!(
             "{prefix}-{}-{}-{}",
             std::process::id(),
             time::OffsetDateTime::now_utc().unix_timestamp_nanos(),
-            self.runs.len()
+            self.run_seq
         )
     }
 
     fn store(&mut self, run_id: String, report: Report, events: Vec<Event>) -> String {
+        if !self.runs.contains_key(&run_id) {
+            while self.runs.len() >= MAX_SESSION_RUNS {
+                if let Some(oldest) = self.run_order.pop_front() {
+                    self.runs.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.run_order.push_back(run_id.clone());
+        }
         self.runs
             .insert(run_id.clone(), RunRecord { report, events });
         run_id
+    }
+
+    fn insert_ai_pending(&mut self, request: BridgeRequest) {
+        let req_id = request.request_id.clone();
+        if !self.ai_pending.contains_key(&req_id) {
+            while self.ai_pending.len() >= MAX_AI_PENDING {
+                if let Some(oldest) = self.ai_pending_order.pop_front() {
+                    self.ai_pending.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.ai_pending_order.push_back(req_id.clone());
+        }
+        self.ai_pending.insert(req_id, request);
+    }
+
+    fn complete_ai_pending(&mut self, request_id: &str, receipt: Value) {
+        self.ai_pending.remove(request_id);
+        self.ai_pending_order.retain(|id| id != request_id);
+        if !self.ai_receipts.contains_key(request_id) {
+            while self.ai_receipts.len() >= MAX_AI_RECEIPTS {
+                if let Some(oldest) = self.ai_receipt_order.pop_front() {
+                    self.ai_receipts.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            self.ai_receipt_order.push_back(request_id.to_string());
+        }
+        self.ai_receipts.insert(request_id.to_string(), receipt);
     }
 }
 
@@ -615,9 +674,7 @@ fn handle_ai_request_check(session: &mut Session, args: &Value) -> Value {
         return ai_error("INTERNAL", &error.to_string());
     }
     let autonomous_mode = status.autonomous_enabled && !session.ai_revoked;
-    session
-        .ai_pending
-        .insert(request.request_id.clone(), request.clone());
+    session.insert_ai_pending(request.clone());
     json!({
         "request_id": request.request_id,
         "status": "PENDING",
@@ -652,6 +709,9 @@ async fn handle_ai_request_status(session: &mut Session, args: &Value) -> Value 
         .and_then(Value::as_u64)
         .unwrap_or(0)
         .min(30_000);
+    if let Some(receipt) = session.ai_receipts.get(&request_id).cloned() {
+        return receipt;
+    }
     let Some(request) = session.ai_pending.get(&request_id).cloned() else {
         return ai_error(
             "INVALID_ARGUMENT",
@@ -728,16 +788,23 @@ async fn handle_ai_request_status(session: &mut Session, args: &Value) -> Value 
 }
 
 fn ai_result_data(session: &mut Session, request: &BridgeRequest, result: BridgeResult) -> Value {
-    match result.status {
-        ResultStatus::Completed => {
+    let data = match result.status {
+        ResultStatus::Completed | ResultStatus::Partial => {
             let Some(report) = result.report else {
                 return ai_error("INTERNAL", "结果缺少报告");
             };
             let run_id = report.run_id.clone();
+            let termination = report.termination;
             session.store(run_id.clone(), report, Vec::new());
+            let status_str = if result.status == ResultStatus::Completed {
+                "COMPLETED"
+            } else {
+                "PARTIAL"
+            };
             json!({
                 "request_id": request.request_id,
-                "status": "COMPLETED",
+                "status": status_str,
+                "termination": termination,
                 "run_id": run_id,
                 "origin": result.origin,
                 "autonomous": result.autonomous,
@@ -758,12 +825,16 @@ fn ai_result_data(session: &mut Session, request: &BridgeRequest, result: Bridge
         ResultStatus::Failed => json!({
             "request_id": request.request_id,
             "status": "FAILED",
+            "termination": result.termination,
             "autonomous": result.autonomous,
-            "network_request_count": 0,
+            "network_request_count": result.network_request_count,
             "error": result.error,
             "protocol_version": PROTOCOL_VERSION,
         }),
-    }
+    };
+    // beta2 E6：终态结果入库后立刻移出 ai_pending，只保留小回执，防止待办无限增长。
+    session.complete_ai_pending(&request.request_id, data.clone());
+    data
 }
 
 /// 任务 B：agent 只能**关闭**自主检测（打开必须由用户在 GUI 设置里完成）。
@@ -834,15 +905,86 @@ pub async fn run_stdio(registry: Registry, locale: Locale) -> u8 {
     }
 }
 
+enum BoundedLine {
+    Eof,
+    Ok(String),
+    TooLong,
+}
+
+/// beta2 E6：受单行字节上限保护的 NDJSON 读取，避免超大行导致内存失控。
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len() + pos > max_bytes {
+                    exceeded = true;
+                } else {
+                    buf.extend_from_slice(&available[..pos]);
+                }
+            }
+            reader.consume(pos + 1);
+            if exceeded {
+                return Ok(BoundedLine::TooLong);
+            }
+            break;
+        }
+        if !exceeded {
+            if buf.len() + available.len() > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        let len = available.len();
+        reader.consume(len);
+    }
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    String::from_utf8(buf)
+        .map(BoundedLine::Ok)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "非 UTF-8 输入"))
+}
+
 async fn serve<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWriteExt + Unpin>(
     registry: Registry,
-    input: R,
+    mut input: R,
     mut stdout: W,
 ) -> std::io::Result<()> {
-    let mut reader = input.lines();
     let mut session = Session::default();
 
-    while let Some(line) = reader.next_line().await? {
+    loop {
+        let line = match read_bounded_line(&mut input, MAX_NDJSON_LINE_BYTES).await {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => {
+                let response =
+                    error_response(None, "INVALID_ARGUMENT", "单行 NDJSON 超过 1 MiB 上限");
+                write_line(&mut stdout, &response).await?;
+                continue;
+            }
+            Ok(BoundedLine::Ok(line)) => line,
+            Err(_) => {
+                let response = error_response(None, "INVALID_ARGUMENT", "输入包含非法 UTF-8 字节");
+                write_line(&mut stdout, &response).await?;
+                continue;
+            }
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -957,11 +1099,26 @@ async fn serve<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWriteExt + Unpin>(
                             }
                             write_line(&mut stdout, &event_notification(&id, &event)).await?;
                         }
-                        line = reader.next_line() => {
-                            let Ok(Some(line)) = line else {
-                                // stdin 断开：请求取消，让运行尽快收束。
-                                let _ = cancel_tx.send(true);
-                                continue;
+                        line = read_bounded_line(&mut input, MAX_NDJSON_LINE_BYTES) => {
+                            let line = match line {
+                                Ok(BoundedLine::Ok(line)) => line,
+                                Ok(BoundedLine::TooLong) => {
+                                    write_line(
+                                        &mut stdout,
+                                        &error_response(
+                                            None,
+                                            "INVALID_ARGUMENT",
+                                            "单行 NDJSON 超过 1 MiB 上限",
+                                        ),
+                                    )
+                                    .await?;
+                                    continue;
+                                }
+                                Ok(BoundedLine::Eof) | Err(_) => {
+                                    // stdin 断开：请求取消，让运行尽快收束。
+                                    let _ = cancel_tx.send(true);
+                                    continue;
+                                }
                             };
                             let Ok(value) = serde_json::from_str::<Value>(&line) else {
                                 continue;
@@ -1217,5 +1374,52 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[tokio::test]
+    async fn e6_oversized_ndjson_line_is_recoverable_and_session_runs_capped() {
+        let mut raw = Vec::new();
+        // 1) 超大单行（> 1 MiB）
+        raw.extend_from_slice(&vec![b'x'; MAX_NDJSON_LINE_BYTES + 64]);
+        raw.push(b'\n');
+        // 2) 紧随其后的合法请求必须能继续正常响应
+        raw.extend_from_slice(
+            br#"{"schema":"parallaxe.agent/v1","id":"ok-after-oversize","op":"list_targets","args":{}}"#,
+        );
+        raw.push(b'\n');
+
+        let mut output = Vec::new();
+        serve(
+            Registry::embedded().unwrap(),
+            BufReader::new(std::io::Cursor::new(raw)),
+            &mut output,
+        )
+        .await
+        .expect("serve must recover");
+
+        let lines: Vec<Value> = String::from_utf8(output)
+            .expect("utf8")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("json line"))
+            .collect();
+        assert_eq!(lines.len(), 2, "应产出超限错误与后续正常响应两行");
+        assert_eq!(lines[0]["ok"], false);
+        assert_eq!(lines[0]["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(lines[1]["id"], "ok-after-oversize");
+        assert_eq!(lines[1]["ok"], true);
+
+        // 会话历史上限：存入 80 轮后应保持 <= MAX_SESSION_RUNS。
+        let mut session = Session::default();
+        for i in 0..80 {
+            let run_id = session.next_run_id("r");
+            let rep = Report::new(
+                parallaxe_core::VERSION,
+                "2026-12-01T00:00:00Z",
+                format!("r-{i}"),
+                Mode::Fixture,
+            );
+            session.store(run_id, rep, Vec::new());
+        }
+        assert_eq!(session.runs.len(), MAX_SESSION_RUNS);
     }
 }

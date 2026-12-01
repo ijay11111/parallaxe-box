@@ -8,7 +8,8 @@ winit = { path = "vendor/winit" }
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.78"
+# beta2 F5：与锁定依赖树实际 MSRV 对齐（time 0.3.55 要求 1.88，clap 4.6.9 要求 1.85）。
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/ijay11111/parallaxe-box"
 

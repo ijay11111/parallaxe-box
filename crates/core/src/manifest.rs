@@ -30,6 +30,9 @@ pub struct RunManifest {
     pub skipped: Vec<(String, String)>,
     /// 网络准备只允许接触这些主机（从获准目标解析，去重排序）。
     pub prepared_hosts: Vec<String>,
+    /// 网络准备精确目标清单 `(host, url)`（从获准目标解析，供 PAC 按精确 URL 求值）。
+    #[serde(default)]
+    pub prepared_urls: Vec<(String, String)>,
     /// 获准数是否超过安全预算、是否需要显式确认。
     pub admission_count: usize,
     pub budget_confirmed: bool,
@@ -121,11 +124,17 @@ pub fn preflight(
         }
     }
 
-    // 主机只从获准目标收集，去重排序保证稳定输出。
+    // 主机只从获准目标收集，去重排序保证稳定输出；同时保留精确 (host, url) 清单供 PAC 求值。
     let mut hosts: BTreeSet<String> = BTreeSet::new();
+    let mut prepared_urls: Vec<(String, String)> = Vec::new();
+    let mut seen_urls: BTreeSet<String> = BTreeSet::new();
     for id in &admitted_ids {
         if let Some(target) = registry.get(id) {
-            hosts.insert(target.host().to_ascii_lowercase());
+            let host = target.host().to_ascii_lowercase();
+            hosts.insert(host.clone());
+            if seen_urls.insert(target.raw.url.clone()) {
+                prepared_urls.push((host, target.raw.url.clone()));
+            }
         }
     }
     let prepared_hosts: Vec<String> = hosts.into_iter().collect();
@@ -144,6 +153,7 @@ pub fn preflight(
             admitted_ids,
             skipped,
             prepared_hosts,
+            prepared_urls,
             admission_count,
             budget_confirmed: options.confirm_budget,
             session_grant_id: grant_id,
