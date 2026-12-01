@@ -157,6 +157,20 @@ pub fn render(
                     resp.on_hover_text(target_id);
                 }
                 if let Some(run) = state.active_run() {
+                    // beta2：把当前项加入/移出「重测选中」，可与其它结果一起重测。
+                    let in_reprobe = state.reprobe_selection.contains(target_id);
+                    let toggle_lbl = translate(
+                        locale,
+                        if in_reprobe {
+                            "gui.explain.reprobe_remove"
+                        } else {
+                            "gui.explain.reprobe_add"
+                        },
+                        &[],
+                    );
+                    if btn_outlined(ui, p, &toggle_lbl, true).clicked() {
+                        actions.push(UiAction::ToggleReprobeSelection(target_id.to_string()));
+                    }
                     if !run.is_fixture
                         && btn_outlined(ui, p, &translate(locale, "gui.explain.reprobe", &[]), true)
                             .clicked()

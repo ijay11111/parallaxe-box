@@ -1572,6 +1572,29 @@ pub fn render(
                     .size(FONT_META)
                     .color(p.text_muted),
                 );
+                // beta2 网络稳定性：用户主动勾选一个或多个结果重测。
+                // 复用 RunCustomTargets（新 run_id、走预检、不覆盖历史），零自动重试。
+                let reprobe_count = state.reprobe_selection.len();
+                if reprobe_count > 0 && !is_fixture_run && !is_running {
+                    let lbl = translate(
+                        locale,
+                        "gui.matrix.reprobe_selected",
+                        &[&reprobe_count.to_string()],
+                    );
+                    if btn_tonal(ui, p, &lbl, true).clicked() {
+                        actions.push(UiAction::RunCustomTargets(state.reprobe_targets()));
+                    }
+                    if ui
+                        .link(
+                            RichText::new(translate(locale, "gui.matrix.reprobe_clear", &[]))
+                                .size(FONT_META)
+                                .color(p.text_muted),
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::ClearReprobeSelection);
+                    }
+                }
                 if state.filter_bucket == ServiceFilterBucket::Attention
                     && !rows.is_empty()
                     && !is_fixture_run
@@ -1582,7 +1605,7 @@ pub fn render(
                         "gui.matrix.retry_filtered",
                         &[&rows.len().to_string()],
                     );
-                    if btn_tonal(ui, p, &retry_lbl, true).clicked() {
+                    if btn_outlined(ui, p, &retry_lbl, true).clicked() {
                         let ids: Vec<String> = rows.iter().map(|r| r.target.clone()).collect();
                         actions.push(UiAction::RunCustomTargets(ids));
                     }
@@ -1667,6 +1690,8 @@ pub fn render(
         }
 
         let mut toggled_elig: Option<String> = None;
+        // beta2 网络稳定性：勾选框在借用 rows 的闭包内只收集，循环结束后再改 state。
+        let mut toggled_reprobe: Option<String> = None;
         let user_imp_lbl = translate(locale, "gui.matrix.user_imported", &[]);
         let selected_target_id = state.selected_target_id.clone();
 
@@ -1949,6 +1974,24 @@ pub fn render(
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                                // beta2：勾选此项以加入「重测选中」；不自动发包。
+                                let checked = state.reprobe_selection.contains(&r.target);
+                                let mark = if checked { "✓" } else { "□" };
+                                if ui
+                                    .button(RichText::new(mark).size(FONT_BODY).color(if checked {
+                                        p.accent
+                                    } else {
+                                        p.text_muted
+                                    }))
+                                    .on_hover_text(translate(
+                                        locale,
+                                        "gui.matrix.reprobe_toggle_hint",
+                                        &[],
+                                    ))
+                                    .clicked()
+                                {
+                                    toggled_reprobe = Some(r.target.clone());
+                                }
                                 if ui
                                     .add(
                                         egui::Button::new(
@@ -2070,6 +2113,9 @@ pub fn render(
             if let Some(id) = toggled_elig {
                 state.toggle_eligibility_expanded(&id);
             }
+            if let Some(id) = toggled_reprobe {
+                state.toggle_reprobe(&id);
+            }
             return;
         }
 
@@ -2167,23 +2213,49 @@ pub fn render(
                                             let content_h = (row_h - v_pad * 2.0).max(32.0);
                                             // 列 1：服务名称 + 分组次行 + 资格/用户导入徽章
                                             cell(ui, widths[0], content_h, |ui| {
-                                                let lbl_resp = ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(service_name(&r.target))
-                                                            .size(FONT_BODY)
-                                                            .strong()
-                                                            .color(p.text_primary),
-                                                    )
-                                                    .sense(Sense::click()),
-                                                );
-                                                if lbl_resp.clicked() {
-                                                    actions.push(UiAction::SelectTarget(
-                                                        r.target.clone(),
-                                                    ));
-                                                }
-                                                if show_tech {
-                                                    lbl_resp.on_hover_text(&r.target);
-                                                }
+                                                // beta2：勾选框与服务名同行，避免挤占下一行。
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = SPACE_1;
+                                                    let checked =
+                                                        state.reprobe_selection.contains(&r.target);
+                                                    let mark = if checked { "✓" } else { "□" };
+                                                    if ui
+                                                        .button(
+                                                            RichText::new(mark)
+                                                                .size(FONT_BODY)
+                                                                .color(if checked {
+                                                                    p.accent
+                                                                } else {
+                                                                    p.text_muted
+                                                                }),
+                                                        )
+                                                        .on_hover_text(translate(
+                                                            locale,
+                                                            "gui.matrix.reprobe_toggle_hint",
+                                                            &[],
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        toggled_reprobe = Some(r.target.clone());
+                                                    }
+                                                    let lbl_resp = ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(service_name(&r.target))
+                                                                .size(FONT_BODY)
+                                                                .strong()
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .sense(Sense::click()),
+                                                    );
+                                                    if lbl_resp.clicked() {
+                                                        actions.push(UiAction::SelectTarget(
+                                                            r.target.clone(),
+                                                        ));
+                                                    }
+                                                    if show_tech {
+                                                        lbl_resp.on_hover_text(&r.target);
+                                                    }
+                                                });
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing =
                                                         vec2(SPACE_1, 2.0);
@@ -2406,6 +2478,9 @@ pub fn render(
 
         if let Some(id) = toggled_elig {
             state.toggle_eligibility_expanded(&id);
+        }
+        if let Some(id) = toggled_reprobe {
+            state.toggle_reprobe(&id);
         }
     });
 }

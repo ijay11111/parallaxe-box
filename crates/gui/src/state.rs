@@ -297,6 +297,23 @@ pub struct AppState {
     pub locale: Locale,
     /// 服务矩阵中用户已展开内联资格说明（ⓘ）的目标 ID 集合。
     pub expanded_eligibility: BTreeSet<String>,
+    /// beta2 网络稳定性：用户在结果页/详情页主动勾选、待重测的目标 ID 集合。
+    /// 重测由用户显式触发（不自动重试），每次生成新 run_id，不覆盖历史证据。
+    pub reprobe_selection: BTreeSet<String>,
+}
+
+impl AppState {
+    /// 切换一个目标的重测勾选状态。
+    pub fn toggle_reprobe(&mut self, target_id: &str) {
+        if !self.reprobe_selection.insert(target_id.to_string()) {
+            self.reprobe_selection.remove(target_id);
+        }
+    }
+
+    /// 当前勾选的重测目标（稳定排序，供执行端使用）。
+    pub fn reprobe_targets(&self) -> Vec<String> {
+        self.reprobe_selection.iter().cloned().collect()
+    }
 }
 
 impl AppState {

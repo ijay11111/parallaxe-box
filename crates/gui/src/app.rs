@@ -1706,6 +1706,12 @@ impl ParallaxeGuiApp {
                         self.start_with_preflight_gate(title, options, false);
                     }
                 }
+                UiAction::ToggleReprobeSelection(target_id) => {
+                    self.state.toggle_reprobe(&target_id);
+                }
+                UiAction::ClearReprobeSelection => {
+                    self.state.reprobe_selection.clear();
+                }
                 UiAction::RunSingleReprobe(target_id) => {
                     let mut options = CheckOptions {
                         targets: vec![target_id],

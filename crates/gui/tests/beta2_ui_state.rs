@@ -114,3 +114,30 @@ fn c2_cancel_unknown_run_id_reports_mismatch() {
     }
     assert_eq!(ack_status, Some("CANCEL_RUN_ID_MISMATCH"));
 }
+
+#[test]
+fn reprobe_selection_toggles_multiple_targets_and_is_stable_sorted() {
+    let mut state = AppState::default();
+    assert!(state.reprobe_targets().is_empty());
+
+    // 用户主动勾选多个结果
+    state.toggle_reprobe("google.gemini");
+    state.toggle_reprobe("google.books");
+    assert_eq!(
+        state.reprobe_targets(),
+        vec!["google.books", "google.gemini"]
+    );
+
+    // 再次点击同一个目标只移除它，不影响其它勾选
+    state.toggle_reprobe("google.gemini");
+    assert_eq!(state.reprobe_targets(), vec!["google.books"]);
+
+    // 重测不覆盖历史：勾选集合与运行历史互不干扰
+    state.run_order.push("run-old".to_string());
+    assert_eq!(state.run_order.len(), 1);
+    assert_eq!(state.reprobe_targets(), vec!["google.books"]);
+
+    state.reprobe_selection.clear();
+    assert!(state.reprobe_targets().is_empty());
+    assert_eq!(state.run_order.len(), 1, "清空勾选不得影响历史运行");
+}
