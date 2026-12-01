@@ -149,13 +149,13 @@ fn main() -> eframe::Result {
     ];
     match args[1].as_str() {
         "check-home" => {
-            steps = vec!["等：简单检查（15 项）"];
+            steps = vec!["等：简单检查（16 项）"];
         }
         "check-home-light" => {
-            steps = vec!["等：简单检查（15 项）"];
+            steps = vec!["等：简单检查（16 项）"];
         }
         "check-home-en" => {
-            steps = vec!["等：Quick Check (15)"];
+            steps = vec!["等：Quick Check (16)"];
         }
         "check-pace" => {
             steps = vec!["等：间隔越大越安全，默认 3500ms 已符合 3–5 秒规范"];

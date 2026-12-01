@@ -852,13 +852,13 @@ pub fn is_private_destination(host: &str) -> bool {
 /// beta2 B1：跳转目的主机是否仍在允许范围。
 ///
 /// - 本机/私有地址一律拒绝（SSRF 边界）；
-/// - 内置 Google 目标：允许 google.com 及官方登录/静态资源域族；
+/// - 内置 Google 目标：允许 google.com / youtube.com 及官方登录/静态资源域族；
 /// - 自定义/对照目标：只允许原主机本身或其子域（不得借跳转扩大到第三方）。
-fn redirect_host_allowed(target_id: &str, original_host: &str, next_host: &str) -> bool {
+pub fn redirect_host_allowed(target_id: &str, original_host: &str, next_host: &str) -> bool {
     if is_private_destination(next_host) {
         return false;
     }
-    let next = next_host.trim_end_matches('.');
+    let next = next_host.trim_end_matches('.').to_ascii_lowercase();
     let orig = original_host.trim_end_matches('.').to_ascii_lowercase();
     if next == orig || next.ends_with(&format!(".{orig}")) {
         return true;
@@ -869,6 +869,8 @@ fn redirect_host_allowed(target_id: &str, original_host: &str, next_host: &str) 
             "googleusercontent.com",
             "gstatic.com",
             "googleapis.com",
+            "youtube.com",
+            "youtu.be",
         ]
         .iter()
         .any(|suffix| next == *suffix || next.ends_with(&format!(".{suffix}")));
@@ -879,10 +881,12 @@ fn redirect_host_allowed(target_id: &str, original_host: &str, next_host: &str) 
 fn is_private_ip(address: std::net::IpAddr) -> bool {
     match address {
         std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.octets()[0] == 0
+                || octets[0] == 0
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
                 || v4.is_broadcast()
                 || v4.is_multicast()
         }

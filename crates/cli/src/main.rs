@@ -672,6 +672,7 @@ async fn run_check(registry: &Registry, args: CheckArgs) -> ExitCode {
         confirm_budget: args.confirm_budget,
         node_sweep: args.node_sweep,
         qos_control: None,
+        offline_only: false,
         run_id: None,
     };
     if options.plan {

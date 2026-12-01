@@ -44,13 +44,14 @@ fn plain_reason_label(code: &str) -> &str {
     }
 }
 
-/// 渲染选中目标的完整证据与解释抽屉（带显式关闭/返回按钮、资格说明 ⓘ 面板与骨架空状态）。
+/// 渲染选中目标的完整证据与解释抽屉（带显式关闭/返回按钮、上一项/下一项导航、资格说明 ⓘ 面板与骨架空状态）。
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
     registry: &Registry,
     state: &AppState,
     static_explain: Option<&StaticTargetExplain>,
+    visible_order: &[String],
     theme: ThemeMode,
     is_narrow_sheet: bool,
     show_tech: bool,
@@ -215,6 +216,32 @@ pub fn render(
             if let Some(se) = static_explain.filter(|s| s.target_id == target_id) {
                 ui.add_space(SPACE_4);
                 render_static_explain(ui, se, theme, locale, show_tech);
+            }
+
+            // beta2 UI：沿用可见筛选/排序顺序的「上一项 / 下一项」快捷切换（参考优化1 HTML 原型）
+            if let Some(pos) = visible_order.iter().position(|id| id == target_id) {
+                ui.add_space(SPACE_4);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                    let has_prev = pos > 0;
+                    let has_next = pos + 1 < visible_order.len();
+                    if btn_outlined(ui, p, &translate(locale, "gui.explain.prev", &[]), has_prev)
+                        .clicked()
+                    {
+                        actions.push(UiAction::SelectTarget(visible_order[pos - 1].clone()));
+                    }
+                    if btn_outlined(ui, p, &translate(locale, "gui.explain.next", &[]), has_next)
+                        .clicked()
+                    {
+                        actions.push(UiAction::SelectTarget(visible_order[pos + 1].clone()));
+                    }
+                    ui.label(
+                        RichText::new(format!("{} / {}", pos + 1, visible_order.len()))
+                            .monospace()
+                            .size(FONT_META)
+                            .color(p.text_muted),
+                    );
+                });
             }
         });
 }

@@ -366,6 +366,7 @@ fn check_options(args: &Value) -> Result<CheckOptions, &'static str> {
             .get("confirm_budget")
             .and_then(|value| value.as_bool())
             .unwrap_or(false),
+        offline_only: false,
         node_sweep: args
             .get("node_sweep")
             .and_then(|value| value.as_bool())
@@ -921,6 +922,11 @@ async fn serve<R: tokio::io::AsyncBufRead + Unpin, W: AsyncWriteExt + Unpin>(
                     }
                 };
                 options.run_id = Some(session.next_run_id("run-check"));
+                // beta2 A6：Agent 本地 check 不建立网络传输端口；非 fixture 请求显式进入离线模式，
+                // 在源码构建与发行构建下均返回同结构零网络报告，而不是报「缺少传输端口」。
+                if options.fixture.is_none() {
+                    options.offline_only = true;
+                }
                 let run_id = options.run_id.clone().unwrap_or_default();
                 session.active = Some(run_id.clone());
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);

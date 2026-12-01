@@ -10,20 +10,24 @@ use crate::icons::{icon, IconKind};
 use crate::{
     commands::ExportFormat,
     layout::{ActiveTab, ViewportTier},
-    state::{AppState, RunView},
+    state::{AppState, RunView, ServiceFilterBucket, ServiceSortOrder, ServiceViewMode},
     theme::{
         btn_outlined, btn_tonal, card_frame, render_admonition, render_pill, render_state_badge,
-        state_badge, subtle_well_frame, Palette, TableDensity, ThemeMode, FONT_BODY, FONT_META,
-        FONT_TITLE, RADIUS_MD, RADIUS_SM, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+        spaced_columns, state_badge, subtle_well_frame, Palette, TableDensity, ThemeMode,
+        FONT_BODY, FONT_DISPLAY, FONT_META, FONT_TITLE, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_1,
+        SPACE_2, SPACE_3, SPACE_4,
     },
     views::{
         eligibility_badge_button, format_eligibility_summary, render_eligibility_notes_panel,
         UiAction,
     },
 };
-use egui::{pos2, vec2, Align, Layout, Margin, Rect, RichText, Rounding, ScrollArea, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align, Layout, Margin, Rect, RichText, Rounding, ScrollArea, Sense, Stroke, Ui,
+};
 use parallaxe_core::contracts::{
-    reason, AttemptFamily, ResultRecord, State, ORIGIN_AGENT_AUTONOMOUS, ORIGIN_USER_IMPORTED,
+    reason, AttemptFamily, ResultRecord, State, Termination, ORIGIN_AGENT_AUTONOMOUS,
+    ORIGIN_USER_IMPORTED,
 };
 use parallaxe_core::destination::{Comparison, Destination, PeerRole};
 use parallaxe_core::i18n::{translate, Locale};
@@ -40,13 +44,279 @@ pub fn service_name(id: &str) -> &str {
         "google.home" => "Google 搜索",
         "google.news" => "Google 新闻",
         "google.youtube" => "YouTube",
+        "google.youtube_music" => "YouTube Music",
         "google.maps" => "Google 地图",
         "google.photos" => "Google 相册",
+        "google.scholar" => "Google 学术",
         other => other
             .strip_prefix("google.")
             .or_else(|| other.strip_prefix("user."))
             .unwrap_or(other),
     }
+}
+
+/// 服务短标识（参考优化1 HTML 原型 `.service-icon`）。
+pub fn service_mark(id: &str) -> &'static str {
+    match id {
+        "google.home" | "google.search" => "G",
+        "google.gemini" => "Ge",
+        "google.books" => "B",
+        "google.news" => "N",
+        "google.drive" => "D",
+        "google.youtube" => "Y",
+        "google.youtube_music" => "M",
+        "google.maps" => "Ma",
+        "google.gmail" | "google.mail" => "GM",
+        "google.play" => "P",
+        "google.one" => "1",
+        "google.photos" => "Ph",
+        "google.scholar" => "S",
+        other if other.starts_with("user.") => "自",
+        other if other.starts_with("control.") => "CF",
+        other if other.starts_with("google.") => "G",
+        _ => "S",
+    }
+}
+
+/// 归属分组展示名（优先用户自定义分组，其次内置家族名）。
+pub fn target_group_label(registry: &Registry, target_id: &str, locale: Locale) -> String {
+    if let Some(ug) = registry.user_group_of(target_id) {
+        return ug.to_string();
+    }
+    if let Some(entry) = registry.get(target_id) {
+        let fam = entry.raw.family.as_str();
+        if locale == Locale::EnUs {
+            return match fam {
+                "identity" => "Identity & Sign-in",
+                "search" => "Search",
+                "content" => "Content & News",
+                "workspace" => "Workspace & Docs",
+                "media" => "Media & Video",
+                "store" => "Store & Apps",
+                "ai" => "AI Services",
+                "education" => "Education",
+                "cloud" => "Cloud Platform",
+                "developer" => "Developer",
+                "static" => "Static Assets",
+                "api" => "General API",
+                "cdn" => "CDN Controls",
+                "domestic" => "Domestic Controls",
+                "social" => "Social & Dev Controls",
+                "user" => "User Imported",
+                _ => "Other",
+            }
+            .to_string();
+        }
+        return match fam {
+            "identity" => "身份与登录",
+            "search" => "搜索与首页",
+            "content" => "新闻与内容",
+            "workspace" => "办公与协作",
+            "media" => "媒体与视频",
+            "store" => "应用与商店",
+            "ai" => "AI 与生成式服务",
+            "education" => "学术与教育",
+            "cloud" => "云与基础服务",
+            "developer" => "开发者平台",
+            "static" => "静态资源域",
+            "api" => "通用 API",
+            "cdn" => "CDN 对照",
+            "domestic" => "国内对照",
+            "social" => "社交与开发对照",
+            "user" => "自定义目标",
+            _ => "其他分组",
+        }
+        .to_string();
+    }
+    if locale == Locale::EnUs {
+        "Other".to_string()
+    } else {
+        "其他分组".to_string()
+    }
+}
+
+/// 渲染中性色「服务返回地区」徽章（严格遵守交互规范：地区代码本身用中性色，无信号显示「未观测」）。
+fn render_region_badge(ui: &mut Ui, country: Option<&str>, p: Palette, locale: Locale) {
+    if let Some(code) = country {
+        egui::Frame::none()
+            .fill(p.card_alt)
+            .stroke(Stroke::new(1.0_f32, p.border))
+            .rounding(Rounding::same(RADIUS_SM))
+            .inner_margin(Margin::symmetric(SPACE_2, 2.0))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(code)
+                            .monospace()
+                            .strong()
+                            .size(FONT_META)
+                            .color(p.text_primary),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
+    } else {
+        ui.add(
+            egui::Label::new(
+                RichText::new(translate(locale, "gui.matrix.region_not_observed", &[]))
+                    .size(FONT_META)
+                    .color(p.text_muted),
+            )
+            .wrap_mode(egui::TextWrapMode::Extend),
+        );
+    }
+}
+
+/// 渲染服务短标识图标块（参考优化1 HTML 原型 `.service-icon`）。
+fn render_service_mark(ui: &mut Ui, target_id: &str, p: Palette) {
+    let mark = service_mark(target_id);
+    egui::Frame::none()
+        .fill(p.accent_soft)
+        .rounding(Rounding::same(RADIUS_MD))
+        .show(ui, |ui| {
+            ui.set_min_size(vec2(28.0, 28.0));
+            ui.with_layout(
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    ui.label(RichText::new(mark).size(FONT_META).strong().color(p.accent));
+                },
+            );
+        });
+}
+
+/// 计算单条记录的传输可达性简述（供完整列表第二列次行展示）。
+fn transport_brief(r: &ResultRecord, locale: Locale) -> String {
+    if let Some(last) = r
+        .transport
+        .attempts
+        .iter()
+        .rev()
+        .find(|a| a.http_status.is_some())
+    {
+        if let Some(code) = last.http_status {
+            if (300..400).contains(&code) {
+                return if locale == Locale::EnUs {
+                    format!("Redirect · HTTP {code}")
+                } else {
+                    format!("收到跳转 · HTTP {code}")
+                };
+            }
+            return if locale == Locale::EnUs {
+                format!("HTTP {code}")
+            } else {
+                format!("有响应 · HTTP {code}")
+            };
+        }
+    }
+    if r.transport.attempts.is_empty() {
+        return if locale == Locale::EnUs {
+            "No attempt".to_string()
+        } else {
+            "未尝试".to_string()
+        };
+    }
+    if locale == Locale::EnUs {
+        "Connection failed / timeout".to_string()
+    } else {
+        "连接未响应或超时".to_string()
+    }
+}
+
+/// 计算单条记录的「检测执行」文案（区分完成、回放完成、超时、取消）。
+fn execution_brief(r: &ResultRecord, run: &RunView, locale: Locale) -> String {
+    if run.is_fixture {
+        return translate(locale, "gui.matrix.exec.fixture", &[]);
+    }
+    if matches!(
+        r.reason.as_deref(),
+        Some(reason::TRANSPORT_TIMEOUT | reason::GLOBAL_TIMEOUT)
+    ) {
+        return translate(locale, "gui.matrix.exec.timeout", &[]);
+    }
+    if matches!(run.termination(), Some(Termination::Cancelled))
+        && r.reason.as_deref() == Some(reason::CANCELLED)
+    {
+        return translate(locale, "gui.matrix.exec.cancelled", &[]);
+    }
+    let done = translate(locale, "gui.matrix.exec.done", &[]);
+    if r.duration_ms > 0 {
+        format!("{done} · {} ms", r.duration_ms)
+    } else {
+        done
+    }
+}
+
+fn plain_skip_brief(code: &str, locale: Locale) -> String {
+    if locale == Locale::EnUs {
+        match code {
+            reason::NO_ADMISSION | reason::ALLOW_ONLINE_FALSE => "Not admitted".to_string(),
+            reason::SAFE_DEFAULT_FALSE => "Opt-in only".to_string(),
+            reason::UNSUPPORTED_CAPABILITY => "Path not verifiable".to_string(),
+            reason::AGENT_OFFLINE_ONLY => "Offline-only mode".to_string(),
+            reason::CANCELLED => "Cancelled".to_string(),
+            other => other.to_string(),
+        }
+    } else {
+        match code {
+            reason::NO_ADMISSION | reason::ALLOW_ONLINE_FALSE => "本次未获联网许可".to_string(),
+            reason::SAFE_DEFAULT_FALSE => "默认不自动检测".to_string(),
+            reason::UNSUPPORTED_CAPABILITY => "路径或网卡绑定不可验证".to_string(),
+            reason::AGENT_OFFLINE_ONLY => "当前为离线模式".to_string(),
+            reason::CANCELLED => "已取消".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// 计算当前筛选与排序下可见的目标 ID 列表（供详情抽屉「上一项 / 下一项」严格对齐可见顺序）。
+pub fn visible_target_order(
+    registry: &Registry,
+    state: &AppState,
+    group_filter: Option<&str>,
+) -> Vec<String> {
+    let Some(run) = state.active_run() else {
+        return Vec::new();
+    };
+    let locale = state.current_locale();
+    let matches_group = |target: &str| {
+        group_filter.map_or(true, |g| target_group_label(registry, target, locale) == g)
+    };
+    let mut rows: Vec<&ResultRecord> = state
+        .filtered_results(run)
+        .into_iter()
+        .filter(|r| matches_group(&r.target))
+        .collect();
+    if state.sort_order == ServiceSortOrder::AttentionFirst && !run.running {
+        rows.sort_by_key(|r| priority(r));
+    }
+    let mut ids: Vec<String> = rows.into_iter().map(|r| r.target.clone()).collect();
+    if matches!(
+        state.filter_bucket,
+        ServiceFilterBucket::All | ServiceFilterBucket::IdleOrSkipped
+    ) && state.filter_state.is_none()
+    {
+        let query = state.search_query.trim().to_ascii_lowercase();
+        for s in &run.skipped {
+            if run.results_by_target.contains_key(&s.target) {
+                continue;
+            }
+            if !matches_group(&s.target) {
+                continue;
+            }
+            if !query.is_empty() {
+                let hit_id = s.target.to_ascii_lowercase().contains(&query);
+                let hit_name = service_name(&s.target)
+                    .to_ascii_lowercase()
+                    .contains(&query);
+                let hit_reason = s.reason.to_ascii_lowercase().contains(&query);
+                if !hit_id && !hit_name && !hit_reason {
+                    continue;
+                }
+            }
+            ids.push(s.target.clone());
+        }
+    }
+    ids
 }
 
 // 仅展示顺序。CN 与地址落点不一致是值得复核的观测值，不等于该服务受限。
@@ -873,6 +1143,7 @@ pub fn render(
     theme: ThemeMode,
     tier: ViewportTier,
     table_density: &mut TableDensity,
+    show_stat_cards: bool,
     show_tech: bool,
     show_ip: bool,
     group_filter: &mut Option<String>,
@@ -884,7 +1155,7 @@ pub fn render(
     let matches_group = |target: &str| {
         group_filter_value
             .as_deref()
-            .map_or(true, |g| registry.user_group_of(target) == Some(g))
+            .map_or(true, |g| target_group_label(registry, target, locale) == g)
     };
     if let Some(run) = state.active_run() {
         let mut dest_rows: Vec<&ResultRecord> = state
@@ -895,28 +1166,143 @@ pub fn render(
         dest_rows.sort_by_key(|r| priority(r));
         render_destination_map_card(ui, &dest_rows, locale, tier, show_tech, show_ip, p, actions);
     }
+
+    // ── 优化1 HTML 原型风格：顶部 4 卡可点击状态筛选条（本次选中 / 需关注 / 通过 / 待测／跳过）──
+    if let Some(run) = state.active_run() {
+        let all_results = run.ordered_results();
+        let skipped_only_count = run
+            .skipped
+            .iter()
+            .filter(|s| !run.results_by_target.contains_key(&s.target))
+            .count();
+        let total_run_items = all_results.len() + skipped_only_count;
+        let attention_count = all_results.iter().filter(|r| r.state != State::Ok).count();
+        let ok_count = all_results.iter().filter(|r| r.state == State::Ok).count();
+        let idle_count = skipped_only_count + run.in_progress_targets.len();
+
+        let stat_cards = [
+            (
+                ServiceFilterBucket::All,
+                translate(locale, "gui.matrix.stat.all", &[]),
+                total_run_items,
+                p.text_primary,
+            ),
+            (
+                ServiceFilterBucket::Attention,
+                translate(locale, "gui.matrix.stat.attention", &[]),
+                attention_count,
+                if attention_count > 0 {
+                    p.warning_fg
+                } else {
+                    p.text_primary
+                },
+            ),
+            (
+                ServiceFilterBucket::Ok,
+                translate(locale, "gui.matrix.stat.ok", &[]),
+                ok_count,
+                if ok_count > 0 {
+                    p.ok_fg
+                } else {
+                    p.text_primary
+                },
+            ),
+            (
+                ServiceFilterBucket::IdleOrSkipped,
+                translate(locale, "gui.matrix.stat.idle", &[]),
+                idle_count,
+                p.text_secondary,
+            ),
+        ];
+
+        if show_stat_cards {
+            let mut clicked_bucket: Option<ServiceFilterBucket> = None;
+            let cols = if ui.available_width() < 620.0 { 2 } else { 4 };
+            for (row_idx, chunk) in stat_cards.chunks(cols).enumerate() {
+                if row_idx > 0 {
+                    ui.add_space(SPACE_2);
+                }
+                spaced_columns(ui, chunk.len(), SPACE_3, |col_ui, idx| {
+                    let (bucket, label, count, num_col) = &chunk[idx];
+                    let active = state.filter_bucket == *bucket;
+                    let (fill, stroke, lbl_col) = if active {
+                        (p.accent_soft, Stroke::new(1.5_f32, p.accent), p.accent)
+                    } else {
+                        (p.card, Stroke::new(1.0_f32, p.border), p.text_secondary)
+                    };
+                    let frame_resp = egui::Frame::none()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .rounding(Rounding::same(RADIUS_LG))
+                        .inner_margin(Margin::symmetric(SPACE_3, SPACE_2))
+                        .show(col_ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(RichText::new(label).size(FONT_META).strong().color(lbl_col));
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new(count.to_string())
+                                    .monospace()
+                                    .strong()
+                                    .size(FONT_DISPLAY)
+                                    .color(if active { p.accent } else { *num_col }),
+                            );
+                        });
+                    let click = col_ui.interact(
+                        frame_resp.response.rect,
+                        col_ui.make_persistent_id(("svc_stat_card", *bucket as u8)),
+                        Sense::click(),
+                    );
+                    if click.clicked() {
+                        clicked_bucket = Some(*bucket);
+                    }
+                });
+            }
+            if let Some(bucket) = clicked_bucket {
+                state.filter_bucket = bucket;
+                if bucket != ServiceFilterBucket::All {
+                    state.filter_state = None;
+                }
+            }
+            ui.add_space(SPACE_3);
+        }
+    }
+
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
 
-        // 卡片标题栏 + 表格行密度预设切换（参考 the_grid 密度参数化）
-        let total_count = state
+        // 卡片标题栏 + 极简卡片 / 完整列表分段切换（参考优化1 HTML 原型 `.segment`）
+        let total_results_count = state
             .active_run()
             .map(|r| r.result_order.len())
             .unwrap_or(0);
+        let skipped_only_total = state
+            .active_run()
+            .map(|r| {
+                r.skipped
+                    .iter()
+                    .filter(|s| !r.results_by_target.contains_key(&s.target))
+                    .count()
+            })
+            .unwrap_or(0);
+        let total_run_count = total_results_count + skipped_only_total;
+        let is_running = state.active_run().is_some_and(|r| r.running);
+        let is_fixture_run = state.active_run().is_some_and(|r| r.is_fixture);
         let is_autonomous = state
             .active_run()
             .and_then(|r| r.report.as_ref())
             .and_then(|rep| rep.origin.as_deref())
             == Some(ORIGIN_AGENT_AUTONOMOUS);
+
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
             ui.label(
                 RichText::new(translate(locale, "gui.matrix.title", &[]))
                     .size(FONT_TITLE)
                     .strong()
                     .color(p.text_primary),
             );
-            if total_count > 0 {
-                let cnt_str = total_count.to_string();
+            if total_run_count > 0 {
+                let cnt_str = total_run_count.to_string();
                 render_pill(
                     ui,
                     &translate(locale, "gui.matrix.total_pill", &[&cnt_str]),
@@ -935,17 +1321,59 @@ pub fn render(
                     translate(locale, "gui.ai.badge.autonomous_run", &[])
                 };
                 render_pill(ui, &auto_lbl, p.warning_fg, p.warning_bg, p.warning_fg);
-                if show_tech {
-                    ui.label(
-                        RichText::new(format!("origin={ORIGIN_AGENT_AUTONOMOUS}"))
-                            .monospace()
-                            .size(FONT_META)
-                            .color(p.text_muted),
-                    );
-                }
             }
-            if tier != ViewportTier::Narrow {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_2;
+                // 极简卡片 / 完整列表分段切换（在 right_to_left 布局中先画右侧「完整」再画左侧「极简」，视觉从左到右为「极简 | 完整」）
+                egui::Frame::none()
+                    .fill(p.canvas)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .rounding(Rounding::same(RADIUS_MD))
+                    .inner_margin(Margin::same(2.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (vm, key) in [
+                                (ServiceViewMode::Table, "gui.matrix.view.table"),
+                                (ServiceViewMode::Cards, "gui.matrix.view.cards"),
+                            ] {
+                                let active = state.service_view_mode == vm;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(translate(locale, key, &[]))
+                                                .size(FONT_META)
+                                                .strong()
+                                                .color(if active {
+                                                    p.accent
+                                                } else {
+                                                    p.text_secondary
+                                                }),
+                                        )
+                                        .fill(if active {
+                                            p.card
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        })
+                                        .stroke(if active {
+                                            Stroke::new(1.0_f32, p.border_subtle)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .rounding(Rounding::same(RADIUS_SM))
+                                        .min_size(vec2(52.0, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    state.service_view_mode = vm;
+                                }
+                            }
+                        });
+                    });
+
+                // 完整列表模式下保留行密度切换（视觉从左到右：舒适 | 紧凑）
+                if state.service_view_mode == ServiceViewMode::Table && tier != ViewportTier::Narrow
+                {
                     egui::Frame::none()
                         .fill(p.canvas)
                         .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -954,7 +1382,7 @@ pub fn render(
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
-                                for preset in [TableDensity::Comfortable, TableDensity::Compact] {
+                                for preset in [TableDensity::Compact, TableDensity::Comfortable] {
                                     let active = *table_density == preset;
                                     if ui
                                         .add(
@@ -974,7 +1402,7 @@ pub fn render(
                                             })
                                             .stroke(Stroke::NONE)
                                             .rounding(Rounding::same(4.0))
-                                            .min_size(vec2(46.0, 22.0)),
+                                            .min_size(vec2(44.0, 22.0)),
                                         )
                                         .on_hover_text(translate(
                                             locale,
@@ -988,88 +1416,96 @@ pub fn render(
                                 }
                             });
                         });
-                    ui.label(
-                        RichText::new(translate(locale, "gui.matrix.density_label", &[]))
-                            .size(FONT_META)
-                            .color(p.text_muted),
-                    );
-                });
-            }
+                }
+            });
         });
 
-        if total_count > 0 {
+        // ── 统一外显控件条（搜索 + 分组筛选 + 排序 + 精准状态筛选，无折叠遮挡）──────────
+        if total_run_count > 0 {
             ui.add_space(SPACE_2);
-            let filter_header = if state.has_active_filters() {
-                translate(locale, "gui.matrix.filter_active", &[])
-            } else {
-                translate(locale, "gui.matrix.filter", &[])
-            };
-            ui.collapsing(filter_header, |ui| {
-                ui.add_space(SPACE_1);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = SPACE_2;
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.search_query)
-                            .desired_width(180.0)
-                            .hint_text(translate(locale, "gui.matrix.search_hint", &[])),
-                    );
-                    let all_states_lbl = translate(locale, "gui.matrix.all_states", &[]);
-                    let selected_text = state
-                        .filter_state
-                        .map(|s| state_badge(s, theme).label(locale))
-                        .unwrap_or_else(|| all_states_lbl.clone());
-                    egui::ComboBox::from_id_salt("state_filter")
-                        .selected_text(selected_text)
+            let mut available_groups: Vec<String> = Vec::new();
+            if let Some(run) = state.active_run() {
+                let mut seen = std::collections::BTreeSet::new();
+                for r in run.ordered_results() {
+                    seen.insert(target_group_label(registry, &r.target, locale));
+                }
+                for s in &run.skipped {
+                    seen.insert(target_group_label(registry, &s.target, locale));
+                }
+                available_groups = seen.into_iter().collect();
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_2);
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.search_query)
+                        .desired_width(if tier == ViewportTier::Narrow {
+                            150.0
+                        } else {
+                            185.0
+                        })
+                        .hint_text(translate(locale, "gui.matrix.search_hint", &[])),
+                );
+                let all_grp_lbl = translate(locale, "gui.matrix.group.all", &[]);
+                let grp_text = group_filter.clone().unwrap_or_else(|| all_grp_lbl.clone());
+                egui::ComboBox::from_id_salt("svc_group_filter")
+                    .selected_text(grp_text)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(group_filter, None, &all_grp_lbl);
+                        for g in &available_groups {
+                            ui.selectable_value(group_filter, Some(g.clone()), g);
+                        }
+                    });
+                let sort_lbl = match state.sort_order {
+                    ServiceSortOrder::SelectionOrder => {
+                        translate(locale, "gui.matrix.sort.source", &[])
+                    }
+                    ServiceSortOrder::AttentionFirst => {
+                        translate(locale, "gui.matrix.sort.attention", &[])
+                    }
+                };
+                ui.add_enabled_ui(!is_running, |ui| {
+                    egui::ComboBox::from_id_salt("svc_sort_order")
+                        .selected_text(sort_lbl)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut state.filter_state, None, &all_states_lbl);
-                            for s in State::ALL {
-                                ui.selectable_value(
+                            ui.selectable_value(
+                                &mut state.sort_order,
+                                ServiceSortOrder::AttentionFirst,
+                                translate(locale, "gui.matrix.sort.attention", &[]),
+                            );
+                            ui.selectable_value(
+                                &mut state.sort_order,
+                                ServiceSortOrder::SelectionOrder,
+                                translate(locale, "gui.matrix.sort.source", &[]),
+                            );
+                        });
+                });
+                let all_states_lbl = translate(locale, "gui.matrix.all_states", &[]);
+                let selected_state_text = state
+                    .filter_state
+                    .map(|s| state_badge(s, theme).label(locale))
+                    .unwrap_or_else(|| all_states_lbl.clone());
+                egui::ComboBox::from_id_salt("state_filter")
+                    .selected_text(selected_state_text)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut state.filter_state, None, &all_states_lbl);
+                        for s in State::ALL {
+                            if ui
+                                .selectable_value(
                                     &mut state.filter_state,
                                     Some(s),
                                     state_badge(s, theme).label(locale),
-                                );
-                            }
-                        });
-                    if btn_outlined(
-                        ui,
-                        p,
-                        &translate(locale, "gui.matrix.clear_filter", &[]),
-                        state.has_active_filters() || group_filter.is_some(),
-                    )
-                    .clicked()
-                    {
-                        *group_filter = None;
-                        actions.push(UiAction::ClearFilters);
-                    }
-                });
-                let user_groups = registry.user_groups();
-                if !user_groups.is_empty() {
-                    ui.add_space(SPACE_1);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(SPACE_1, SPACE_1);
-                        ui.label(
-                            RichText::new("按分组：")
-                                .size(FONT_META)
-                                .color(p.text_secondary),
-                        );
-                        if ui
-                            .selectable_label(group_filter.is_none(), "全部")
-                            .clicked()
-                        {
-                            *group_filter = None;
-                        }
-                        for group in &user_groups {
-                            let active = group_filter.as_deref() == Some(group.as_str());
-                            if ui.selectable_label(active, group).clicked() {
-                                *group_filter = if active { None } else { Some(group.clone()) };
+                                )
+                                .clicked()
+                            {
+                                state.filter_bucket = ServiceFilterBucket::All;
                             }
                         }
                     });
-                }
             });
         }
 
-        ui.add_space(SPACE_3);
+        ui.add_space(SPACE_2);
         let Some(run) = state.active_run() else {
             subtle_well_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -1087,16 +1523,110 @@ pub fn render(
             .into_iter()
             .filter(|r| matches_group(&r.target))
             .collect();
-        rows.sort_by_key(|r| priority(r));
-        if rows.is_empty() {
+        if state.sort_order == ServiceSortOrder::AttentionFirst && !run.running {
+            rows.sort_by_key(|r| priority(r));
+        }
+
+        // 收集符合筛选条件的已跳过目标（让「待测／跳过」和「本次选中」口径与覆盖页完全对账）
+        let query_lower = state.search_query.trim().to_ascii_lowercase();
+        let skipped_rows: Vec<(&str, &str)> = if matches!(
+            state.filter_bucket,
+            ServiceFilterBucket::All | ServiceFilterBucket::IdleOrSkipped
+        ) && state.filter_state.is_none()
+        {
+            run.skipped
+                .iter()
+                .filter(|s| !run.results_by_target.contains_key(&s.target))
+                .filter(|s| matches_group(&s.target))
+                .filter(|s| {
+                    if query_lower.is_empty() {
+                        return true;
+                    }
+                    s.target.to_ascii_lowercase().contains(&query_lower)
+                        || service_name(&s.target)
+                            .to_ascii_lowercase()
+                            .contains(&query_lower)
+                        || s.reason.to_ascii_lowercase().contains(&query_lower)
+                })
+                .map(|s| (s.target.as_str(), s.reason.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let shown_count = rows.len() + skipped_rows.len();
+        let any_filter = state.has_active_filters() || group_filter.is_some();
+
+        // ── 显示元信息条（当前显示 X 项 · 本轮 Y 项 + 清除筛选 + 重测当前异常项）──────────
+        if total_run_count > 0 && (show_stat_cards || any_filter || total_run_count > 1) {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                let s_cnt = shown_count.to_string();
+                let t_cnt = total_run_count.to_string();
+                ui.label(
+                    RichText::new(translate(
+                        locale,
+                        "gui.matrix.meta.showing",
+                        &[&s_cnt, &t_cnt],
+                    ))
+                    .size(FONT_META)
+                    .color(p.text_muted),
+                );
+                if state.filter_bucket == ServiceFilterBucket::Attention
+                    && !rows.is_empty()
+                    && !is_fixture_run
+                    && !is_running
+                {
+                    let retry_lbl = translate(
+                        locale,
+                        "gui.matrix.retry_filtered",
+                        &[&rows.len().to_string()],
+                    );
+                    if btn_tonal(ui, p, &retry_lbl, true).clicked() {
+                        let ids: Vec<String> = rows.iter().map(|r| r.target.clone()).collect();
+                        actions.push(UiAction::RunCustomTargets(ids));
+                    }
+                }
+                if any_filter {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .link(
+                                RichText::new(translate(locale, "gui.matrix.clear_filter", &[]))
+                                    .size(FONT_META)
+                                    .color(p.accent),
+                            )
+                            .clicked()
+                        {
+                            *group_filter = None;
+                            actions.push(UiAction::ClearFilters);
+                        }
+                    });
+                }
+            });
+            ui.add_space(SPACE_2);
+        }
+
+        if shown_count == 0 {
             subtle_well_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if state.has_active_filters() {
+                if any_filter {
                     ui.label(
                         RichText::new(translate(locale, "gui.matrix.empty_filtered", &[]))
                             .size(FONT_BODY)
                             .color(p.text_secondary),
                     );
+                    ui.add_space(SPACE_2);
+                    if btn_outlined(
+                        ui,
+                        p,
+                        &translate(locale, "gui.matrix.clear_filter", &[]),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        *group_filter = None;
+                        actions.push(UiAction::ClearFilters);
+                    }
                 } else {
                     let msg_key = if run.is_zero_admission_online() {
                         "gui.matrix.empty_zero_admission"
@@ -1137,21 +1667,257 @@ pub fn render(
         }
 
         let mut toggled_elig: Option<String> = None;
-        let unknown_reg = translate(locale, "gui.matrix.region_unknown", &[]);
         let user_imp_lbl = translate(locale, "gui.matrix.user_imported", &[]);
+        let selected_target_id = state.selected_target_id.clone();
 
-        let stacked = tier == ViewportTier::Narrow || ui.available_width() < 760.0;
+        // 零准入在线运行：即使下方列出了全部已跳过目标，仍在顶部给出诚实说明与离线演示入口。
+        if run.is_zero_admission_online() && rows.is_empty() {
+            render_admonition(ui, p.info_bg, p.info_fg, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(translate(locale, "gui.matrix.empty_zero_admission", &[]))
+                            .size(FONT_META)
+                            .color(p.text_primary),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(SPACE_2);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_3, SPACE_1);
+                    if btn_outlined(
+                        ui,
+                        p,
+                        &translate(locale, "gui.matrix.btn.coverage", &[]),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::SwitchTab(ActiveTab::Coverage));
+                    }
+                    if ui
+                        .link(translate(locale, "gui.matrix.btn.demo_books", &[]))
+                        .clicked()
+                    {
+                        actions.push(UiAction::RunScenario(
+                            crate::commands::OfflineScenario::BooksAndSharedCdnGuard,
+                        ));
+                    }
+                });
+            });
+            ui.add_space(SPACE_2);
+        }
+
+        // ── 视图 1：极简卡片网格（参考优化1 HTML 原型 `.results` / `.result-card`）────────
+        if state.service_view_mode == ServiceViewMode::Cards {
+            let avail_w = ui.available_width();
+            let cols = if avail_w >= 860.0 {
+                3
+            } else if avail_w >= 380.0 {
+                2
+            } else {
+                1
+            };
+
+            enum CardEntry<'a> {
+                Result(&'a ResultRecord),
+                Skipped(&'a str, &'a str),
+            }
+            let mut entries: Vec<CardEntry<'_>> =
+                rows.iter().copied().map(CardEntry::Result).collect();
+            for (tid, rsn) in &skipped_rows {
+                entries.push(CardEntry::Skipped(tid, rsn));
+            }
+
+            for (chunk_idx, chunk) in entries.chunks(cols).enumerate() {
+                if chunk_idx > 0 {
+                    ui.add_space(SPACE_3);
+                }
+                spaced_columns(ui, cols, SPACE_3, |col_ui, idx| {
+                    let Some(entry) = chunk.get(idx) else {
+                        return;
+                    };
+                    match entry {
+                        CardEntry::Result(r) => {
+                            let is_selected =
+                                selected_target_id.as_deref() == Some(r.target.as_str());
+                            let (fill, stroke) = if is_selected {
+                                (p.accent_soft, Stroke::new(1.5_f32, p.accent))
+                            } else {
+                                (p.card, Stroke::new(1.0_f32, p.border))
+                            };
+                            let card_resp = egui::Frame::none()
+                                .fill(fill)
+                                .stroke(stroke)
+                                .rounding(Rounding::same(RADIUS_LG))
+                                .inner_margin(Margin::same(SPACE_3))
+                                .show(col_ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.set_min_height(106.0);
+                                    // 行 1：服务图标 + 服务名称 + 右侧中性色「服务返回地区」
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                                        if avail_w >= 460.0 {
+                                            render_service_mark(ui, &r.target, p);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(service_name(&r.target))
+                                                    .size(FONT_BODY)
+                                                    .strong()
+                                                    .color(p.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                render_region_badge(
+                                                    ui,
+                                                    r.service_observed.observed_country.as_deref(),
+                                                    p,
+                                                    locale,
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(SPACE_2);
+                                    // 行 2：9 态语义徽章 + 右侧 ↗ 提示
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                                        render_state_badge(ui, r.state, theme, locale, true);
+                                        if r.origin.as_deref() == Some(ORIGIN_USER_IMPORTED) {
+                                            render_pill(
+                                                ui,
+                                                &user_imp_lbl,
+                                                p.warning_fg,
+                                                p.warning_bg,
+                                                p.warning_fg,
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new("↗")
+                                                        .size(FONT_TITLE)
+                                                        .color(p.accent),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(SPACE_2);
+                                    // 行 3：简洁一行原因说明
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(summary(r, locale))
+                                                .size(FONT_META)
+                                                .color(p.text_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            let click = col_ui.interact(
+                                card_resp.response.rect,
+                                col_ui.make_persistent_id(("svc_card", &r.target)),
+                                Sense::click(),
+                            );
+                            if click.clicked() {
+                                actions.push(UiAction::SelectTarget(r.target.clone()));
+                            }
+                        }
+                        CardEntry::Skipped(tid, rsn) => {
+                            let is_selected = selected_target_id.as_deref() == Some(*tid);
+                            let (fill, stroke) = if is_selected {
+                                (p.accent_soft, Stroke::new(1.5_f32, p.accent))
+                            } else {
+                                (p.card_alt, Stroke::new(1.0_f32, p.border_subtle))
+                            };
+                            let card_resp = egui::Frame::none()
+                                .fill(fill)
+                                .stroke(stroke)
+                                .rounding(Rounding::same(RADIUS_LG))
+                                .inner_margin(Margin::same(SPACE_3))
+                                .show(col_ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.set_min_height(106.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                                        if avail_w >= 460.0 {
+                                            render_service_mark(ui, tid, p);
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(service_name(tid))
+                                                    .size(FONT_BODY)
+                                                    .strong()
+                                                    .color(p.text_primary),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                render_region_badge(ui, None, p, locale);
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(SPACE_2);
+                                    ui.horizontal(|ui| {
+                                        render_pill(
+                                            ui,
+                                            &format!(
+                                                "· {}",
+                                                translate(locale, "gui.matrix.skipped_badge", &[])
+                                            ),
+                                            p.text_secondary,
+                                            p.card,
+                                            p.border,
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new("↗")
+                                                        .size(FONT_TITLE)
+                                                        .color(p.text_muted),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(SPACE_2);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(plain_skip_brief(rsn, locale))
+                                                .size(FONT_META)
+                                                .color(p.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            let click = col_ui.interact(
+                                card_resp.response.rect,
+                                col_ui.make_persistent_id(("svc_card_skip", tid)),
+                                Sense::click(),
+                            );
+                            if click.clicked() {
+                                actions.push(UiAction::SelectTarget((*tid).to_string()));
+                            }
+                        }
+                    }
+                });
+            }
+            return;
+        }
+
+        // ── 视图 2：完整列表（宽屏 4 列 + 操作；窄屏带标签 2×2 摘要卡）────────────────────
+        let stacked = tier == ViewportTier::Narrow || ui.available_width() < 700.0;
         if stacked {
             for (idx, r) in rows.into_iter().enumerate() {
                 if idx > 0 {
                     ui.add_space(SPACE_3);
                 }
                 ui.push_id(&r.target, |ui| {
-                    let country = r
-                        .service_observed
-                        .observed_country
-                        .as_deref()
-                        .unwrap_or(&unknown_reg);
+                    let is_selected = selected_target_id.as_deref() == Some(r.target.as_str());
                     let is_alert = matches!(
                         r.state,
                         State::Restricted
@@ -1159,7 +1925,9 @@ pub fn render(
                             | State::LocalPathError
                             | State::Conflict
                     );
-                    let row_bg = if is_alert {
+                    let row_bg = if is_selected {
+                        p.accent_soft
+                    } else if is_alert {
                         p.warning_bg.gamma_multiply(0.45)
                     } else {
                         p.card_alt
@@ -1167,17 +1935,34 @@ pub fn render(
                     let elig_expanded = state.expanded_eligibility.contains(&r.target);
                     egui::Frame::none()
                         .fill(row_bg)
-                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .stroke(Stroke::new(
+                            if is_selected { 1.5_f32 } else { 1.0_f32 },
+                            if is_selected {
+                                p.accent
+                            } else {
+                                p.border_subtle
+                            },
+                        ))
                         .rounding(Rounding::same(RADIUS_MD))
                         .inner_margin(Margin::same(SPACE_3))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(service_name(&r.target))
-                                        .size(FONT_TITLE)
-                                        .strong(),
-                                );
+                                ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(service_name(&r.target))
+                                                .size(FONT_TITLE)
+                                                .strong()
+                                                .color(p.text_primary),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SelectTarget(r.target.clone()));
+                                }
                                 if r.origin.as_deref() == Some(ORIGIN_USER_IMPORTED) {
                                     render_pill(
                                         ui,
@@ -1187,16 +1972,11 @@ pub fn render(
                                         p.warning_fg,
                                     );
                                 }
-                                ui.label(
-                                    RichText::new(country)
-                                        .monospace()
-                                        .strong()
-                                        .size(FONT_BODY)
-                                        .color(if country == "CN" {
-                                            p.warning_fg
-                                        } else {
-                                            p.text_primary
-                                        }),
+                                render_region_badge(
+                                    ui,
+                                    r.service_observed.observed_country.as_deref(),
+                                    p,
+                                    locale,
                                 );
                                 render_state_badge(ui, r.state, theme, locale, true);
                                 if !r.eligibility_notes.is_empty()
@@ -1213,6 +1993,15 @@ pub fn render(
                                 }
                             });
                             ui.add_space(SPACE_1);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {}",
+                                    transport_brief(r, locale),
+                                    execution_brief(r, run, locale)
+                                ))
+                                .size(FONT_META)
+                                .color(p.text_muted),
+                            );
                             ui.label(
                                 RichText::new(summary(r, locale))
                                     .size(FONT_BODY)
@@ -1246,41 +2035,64 @@ pub fn render(
                         });
                 });
             }
+            for (tid, rsn) in &skipped_rows {
+                ui.add_space(SPACE_2);
+                subtle_well_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                        if ui
+                            .link(
+                                RichText::new(service_name(tid))
+                                    .strong()
+                                    .color(p.text_primary),
+                            )
+                            .clicked()
+                        {
+                            actions.push(UiAction::SelectTarget((*tid).to_string()));
+                        }
+                        render_pill(
+                            ui,
+                            &translate(locale, "gui.matrix.skipped_badge", &[]),
+                            p.text_secondary,
+                            p.card,
+                            p.border,
+                        );
+                        render_region_badge(ui, None, p, locale);
+                    });
+                    ui.label(
+                        RichText::new(plain_skip_brief(rsn, locale))
+                            .size(FONT_META)
+                            .color(p.text_muted),
+                    );
+                });
+            }
             if let Some(id) = toggled_elig {
                 state.toggle_eligibility_expanded(&id);
             }
             return;
         }
 
-        // 桌面端：固定最小列宽 + 横向滚动数据表（参考 gpui-kit DataTable + the_grid）
+        // 桌面端完整列表：固定四核心列（服务名称 / 可达性与判定 / 服务返回地区 / 检测执行）+ 操作
         let col_gap = SPACE_2;
-        let col_service = 156.0_f32;
-        let col_region = 76.0_f32;
-        let col_state = 148.0_f32;
-        let col_stack = 148.0_f32;
-        let col_ops = 180.0_f32;
-        let fixed_sum = col_service + col_region + col_state + col_stack + col_ops + col_gap * 5.0;
+        let col_service = 186.0_f32;
+        let col_verdict = 190.0_f32;
+        let col_region = 104.0_f32;
+        let col_ops = 200.0_f32;
+        let fixed_sum = col_service + col_verdict + col_region + col_ops + col_gap * 4.0;
         let table_outer_w = ui.available_width();
         let avail_inner = (table_outer_w - SPACE_4 - 6.0).max(0.0);
-        let col_summary = (avail_inner - fixed_sum).max(160.0);
-        let widths = [
-            col_service,
-            col_region,
-            col_state,
-            col_stack,
-            col_summary,
-            col_ops,
-        ];
-        let total_w: f32 = widths.iter().sum::<f32>() + col_gap * 5.0 + SPACE_4;
+        let col_exec = (avail_inner - fixed_sum).max(180.0);
+        let widths = [col_service, col_verdict, col_region, col_exec, col_ops];
+        let total_w: f32 = widths.iter().sum::<f32>() + col_gap * 4.0 + SPACE_4;
         let row_h = table_density.row_height();
         let v_pad = table_density.cell_v_pad();
 
         let headers = [
             translate(locale, "gui.matrix.col.service", &[]),
+            translate(locale, "gui.matrix.col.reach_verdict", &[]),
             translate(locale, "gui.matrix.col.region", &[]),
-            translate(locale, "gui.matrix.col.verdict", &[]),
-            translate(locale, "gui.matrix.col.stack", &[]),
-            translate(locale, "gui.matrix.col.summary", &[]),
+            translate(locale, "gui.matrix.col.execution", &[]),
             translate(locale, "gui.matrix.col.actions", &[]),
         ];
 
@@ -1322,47 +2134,64 @@ pub fn render(
                         // 数据行
                         for (idx, r) in rows.into_iter().enumerate() {
                             ui.push_id(&r.target, |ui| {
-                                let country = r
-                                    .service_observed
-                                    .observed_country
-                                    .as_deref()
-                                    .unwrap_or(&unknown_reg);
-                                let stripe_color = match r.state {
-                                    State::Blocked | State::LocalPathError => Some(p.danger_fg),
-                                    State::Restricted | State::Conflict => Some(p.warning_fg),
-                                    // 正常/仅可达/未知/不支持/信号失效：不画左侧阈值条。
-                                    State::Ok
-                                    | State::ReachableOnly
-                                    | State::Unknown
-                                    | State::Unsupported
-                                    | State::SignalStale => None,
+                                let is_selected =
+                                    selected_target_id.as_deref() == Some(r.target.as_str());
+                                let stripe_color = if is_selected {
+                                    Some(p.accent)
+                                } else {
+                                    match r.state {
+                                        State::Blocked | State::LocalPathError => Some(p.danger_fg),
+                                        State::Restricted | State::Conflict => Some(p.warning_fg),
+                                        State::Ok
+                                        | State::ReachableOnly
+                                        | State::Unknown
+                                        | State::Unsupported
+                                        | State::SignalStale => None,
+                                    }
                                 };
-                                let row_bg = if idx % 2 == 1 {
+                                let row_bg = if is_selected {
+                                    p.accent_soft
+                                } else if idx % 2 == 1 {
                                     p.table_even_bg
                                 } else {
                                     p.card
                                 };
                                 let elig_expanded = state.expanded_eligibility.contains(&r.target);
+                                let grp_label = target_group_label(registry, &r.target, locale);
                                 let row_resp = egui::Frame::none()
                                     .fill(row_bg)
                                     .inner_margin(Margin::symmetric(SPACE_2, v_pad))
                                     .show(ui, |ui| {
                                         ui.horizontal_top(|ui| {
                                             ui.spacing_mut().item_spacing.x = col_gap;
-                                            let content_h = (row_h - v_pad * 2.0).max(28.0);
+                                            let content_h = (row_h - v_pad * 2.0).max(32.0);
+                                            // 列 1：服务名称 + 分组次行 + 资格/用户导入徽章
                                             cell(ui, widths[0], content_h, |ui| {
-                                                let resp = ui.label(
-                                                    RichText::new(service_name(&r.target))
-                                                        .size(FONT_BODY)
-                                                        .strong()
-                                                        .color(p.text_primary),
+                                                let lbl_resp = ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(service_name(&r.target))
+                                                            .size(FONT_BODY)
+                                                            .strong()
+                                                            .color(p.text_primary),
+                                                    )
+                                                    .sense(Sense::click()),
                                                 );
+                                                if lbl_resp.clicked() {
+                                                    actions.push(UiAction::SelectTarget(
+                                                        r.target.clone(),
+                                                    ));
+                                                }
                                                 if show_tech {
-                                                    resp.on_hover_text(&r.target);
+                                                    lbl_resp.on_hover_text(&r.target);
                                                 }
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing =
                                                         vec2(SPACE_1, 2.0);
+                                                    ui.label(
+                                                        RichText::new(&grp_label)
+                                                            .size(FONT_META)
+                                                            .color(p.text_muted),
+                                                    );
                                                     if r.origin.as_deref()
                                                         == Some(ORIGIN_USER_IMPORTED)
                                                     {
@@ -1388,41 +2217,20 @@ pub fn render(
                                                     }
                                                 });
                                             });
+                                            // 列 2：可达性与判定（9 态徽章 + 传输观测次行）
                                             cell(ui, widths[1], content_h, |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(country)
-                                                            .monospace()
-                                                            .strong()
-                                                            .size(FONT_BODY)
-                                                            .color(if country == "CN" {
-                                                                p.warning_fg
-                                                            } else {
-                                                                p.text_primary
-                                                            }),
-                                                    )
-                                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                                );
-                                            });
-                                            cell(ui, widths[2], content_h, |ui| {
                                                 render_state_badge(
                                                     ui, r.state, theme, locale, true,
                                                 );
-                                            });
-                                            cell(ui, widths[3], content_h, |ui| {
                                                 let v4 = family(r, AttemptFamily::V4, locale);
                                                 let v6 = family(r, AttemptFamily::V6, locale);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(format!(
-                                                            "v4  {v4}\nv6  {v6}"
-                                                        ))
-                                                        .monospace()
+                                                let t_brief = transport_brief(r, locale);
+                                                ui.label(
+                                                    RichText::new(t_brief)
                                                         .size(FONT_META)
                                                         .color(p.text_secondary),
-                                                    )
-                                                    .wrap_mode(egui::TextWrapMode::Extend),
-                                                );
+                                                )
+                                                .on_hover_text(format!("IPv4: {v4} · IPv6: {v6}"));
                                                 if let Some(note) = path_note(r) {
                                                     ui.label(
                                                         RichText::new(note)
@@ -1431,14 +2239,31 @@ pub fn render(
                                                     );
                                                 }
                                             });
-                                            cell(ui, widths[4], content_h, |ui| {
-                                                ui.label(
-                                                    RichText::new(summary(r, locale))
-                                                        .size(FONT_BODY)
-                                                        .color(p.text_primary),
+                                            // 列 3：服务返回地区（中性色徽章或「未观测」）
+                                            cell(ui, widths[2], content_h, |ui| {
+                                                render_region_badge(
+                                                    ui,
+                                                    r.service_observed.observed_country.as_deref(),
+                                                    p,
+                                                    locale,
                                                 );
                                             });
-                                            cell(ui, widths[5], content_h, |ui| {
+                                            // 列 4：检测执行 + 简洁原因摘要
+                                            cell(ui, widths[3], content_h, |ui| {
+                                                ui.label(
+                                                    RichText::new(execution_brief(r, run, locale))
+                                                        .size(FONT_META)
+                                                        .strong()
+                                                        .color(p.text_primary),
+                                                );
+                                                ui.label(
+                                                    RichText::new(summary(r, locale))
+                                                        .size(FONT_META)
+                                                        .color(p.text_secondary),
+                                                );
+                                            });
+                                            // 列 5：操作
+                                            cell(ui, widths[4], content_h, |ui| {
                                                 operations(ui, r, p, locale, actions);
                                             });
                                         });
@@ -1455,7 +2280,6 @@ pub fn render(
                                         }
                                     });
 
-                                // 顶部细分隔线 + 异常行左侧 3px 阈值指示条
                                 let rect = row_resp.response.rect;
                                 ui.painter().line_segment(
                                     [
@@ -1471,6 +2295,110 @@ pub fn render(
                                     );
                                     ui.painter().rect_filled(bar, Rounding::same(1.5), sc);
                                 }
+                            });
+                        }
+
+                        // 已跳过条目行
+                        for (s_idx, (tid, rsn)) in skipped_rows.iter().enumerate() {
+                            ui.push_id(("skip_row", *tid), |ui| {
+                                let is_selected = selected_target_id.as_deref() == Some(*tid);
+                                let row_bg = if is_selected {
+                                    p.accent_soft
+                                } else if s_idx % 2 == 1 {
+                                    p.table_even_bg
+                                } else {
+                                    p.card
+                                };
+                                let grp_label = target_group_label(registry, tid, locale);
+                                let row_resp = egui::Frame::none()
+                                    .fill(row_bg)
+                                    .inner_margin(Margin::symmetric(SPACE_2, v_pad))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_top(|ui| {
+                                            ui.spacing_mut().item_spacing.x = col_gap;
+                                            let content_h = (row_h - v_pad * 2.0).max(28.0);
+                                            cell(ui, widths[0], content_h, |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(service_name(tid))
+                                                                .size(FONT_BODY)
+                                                                .strong()
+                                                                .color(p.text_primary),
+                                                        )
+                                                        .frame(false),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::SelectTarget(
+                                                        (*tid).to_string(),
+                                                    ));
+                                                }
+                                                ui.label(
+                                                    RichText::new(&grp_label)
+                                                        .size(FONT_META)
+                                                        .color(p.text_muted),
+                                                );
+                                            });
+                                            cell(ui, widths[1], content_h, |ui| {
+                                                render_pill(
+                                                    ui,
+                                                    &format!(
+                                                        "· {}",
+                                                        translate(
+                                                            locale,
+                                                            "gui.matrix.skipped_badge",
+                                                            &[]
+                                                        )
+                                                    ),
+                                                    p.text_secondary,
+                                                    p.card_alt,
+                                                    p.border,
+                                                );
+                                            });
+                                            cell(ui, widths[2], content_h, |ui| {
+                                                render_region_badge(ui, None, p, locale);
+                                            });
+                                            cell(ui, widths[3], content_h, |ui| {
+                                                ui.label(
+                                                    RichText::new(translate(
+                                                        locale,
+                                                        "gui.matrix.exec.skipped",
+                                                        &[],
+                                                    ))
+                                                    .size(FONT_META)
+                                                    .color(p.text_muted),
+                                                );
+                                                ui.label(
+                                                    RichText::new(plain_skip_brief(rsn, locale))
+                                                        .size(FONT_META)
+                                                        .color(p.text_muted),
+                                                );
+                                            });
+                                            cell(ui, widths[4], content_h, |ui| {
+                                                if ui
+                                                    .link(translate(
+                                                        locale,
+                                                        "gui.matrix.evidence_detail",
+                                                        &[],
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    actions.push(UiAction::SelectTarget(
+                                                        (*tid).to_string(),
+                                                    ));
+                                                }
+                                            });
+                                        });
+                                    });
+                                let rect = row_resp.response.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        pos2(rect.left(), rect.top()),
+                                        pos2(rect.right(), rect.top()),
+                                    ],
+                                    Stroke::new(1.0_f32, p.border_subtle),
+                                );
                             });
                         }
                     });

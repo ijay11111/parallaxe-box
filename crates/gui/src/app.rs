@@ -33,7 +33,7 @@ use crate::layout::{ActiveTab, LayoutSpec, MobileTab, ViewportTier};
 use crate::plugin_host::PluginHost;
 use crate::schedule_ui::SchedulePrefs;
 use crate::settings_store;
-use crate::state::AppState;
+use crate::state::{AppState, ServiceViewMode};
 use crate::theme::{
     apply_theme, btn_filled, btn_outlined, btn_tonal, card_frame, install_cjk_fonts, kv_row,
     render_admonition, render_modal_scrim, render_pill, render_running_pulse_bar, spaced_columns,
@@ -47,8 +47,8 @@ use crate::views::plan::PlanDraft;
 use crate::views::settings_plugins;
 use crate::views::{
     ai_debug_panel, check_panel, coverage_panel, default_bundle_panel, distribution_mode_panel,
-    explain_drawer, guard_panel, overview_minimal, overview_normal, service_matrix, settings_page,
-    target_tree, timeline_view, top_bar, UiAction,
+    explain_drawer, guard_panel, overview_minimal, overview_normal, preflight_modal,
+    service_matrix, settings_page, target_tree, timeline_view, top_bar, UiAction,
 };
 
 /// 启动原生 `eframe/egui` 窗口（仅绑定本机图形会话，不监听任何网络端口）。
@@ -180,9 +180,14 @@ pub struct ParallaxeGuiApp {
     pac_input: String,
     only_selected_uncovered: bool,
     checked_targets: BTreeSet<String>,
+    /// beta2 F1：检测范围互斥模式（预设 vs 自选），保留自选草稿。
+    scope_mode: check_panel::ScopeMode,
+    /// beta2 A5/F1：统一运行前预检与预算确认弹窗状态。
+    preflight_modal: Option<preflight_modal::PreflightModalState>,
     tree_filter: String,
     static_explain: Option<StaticTargetExplain>,
     selftest_banner: Option<String>,
+    export_format: ExportFormat,
     export_path_input: String,
     export_preview: Option<(ExportFormat, String)>,
     export_status: Option<String>,
@@ -326,10 +331,13 @@ impl ParallaxeGuiApp {
             pac_input: String::new(),
             only_selected_uncovered: true,
             checked_targets: BTreeSet::new(),
+            scope_mode: check_panel::ScopeMode::Preset,
+            preflight_modal: None,
             tree_filter: String::new(),
             static_explain: None,
             selftest_banner: None,
-            export_path_input: "parallaxe-report.json".to_string(),
+            export_format: ExportFormat::Markdown,
+            export_path_input: "parallaxe-report.md".to_string(),
             export_preview: None,
             export_status: None,
             import_view: ImportViewState::default(),
@@ -1176,6 +1184,121 @@ impl ParallaxeGuiApp {
             self.settings_page = settings_page::SettingsPage::Root;
         }
     }
+    /// beta2 E4：目录变更后裁剪已失效的手选目标 ID，防止陈旧 ID 导致下次自选检测整组失败。
+    fn prune_stale_checked_targets(&mut self) {
+        let before = self.checked_targets.len();
+        self.checked_targets
+            .retain(|id| self.registry.get(id).is_some());
+        let removed = before.saturating_sub(self.checked_targets.len());
+        if removed > 0 {
+            if self.checked_targets.is_empty() {
+                self.scope_mode = check_panel::ScopeMode::Preset;
+            }
+            self.selftest_banner = Some(format!(
+                "目录已更新：已自动移除 {removed} 个失效的自选目标 ID。"
+            ));
+        }
+    }
+
+    /// beta2 A5/F1：所有检测入口先走纯本地预检；超安全预算（>30）或显式点「检测预检」时弹出确认窗，
+    /// 零网络发包直到用户确认锁定该快照。
+    fn start_with_preflight_gate(
+        &mut self,
+        scope_title: String,
+        mut options: CheckOptions,
+        force_modal: bool,
+    ) {
+        if self.pending {
+            if let Some(run_id) = options.run_id.as_deref() {
+                self.registry.revoke_session_grant_for_run(run_id);
+            }
+            self.state.last_command_error = Some(
+                if self.state.current_locale() == Locale::EnUs {
+                    "Another check is currently running; please wait or cancel it first."
+                } else {
+                    "当前已有检测正在运行，请等待完成或先取消后再发起新检测。"
+                }
+                .to_string(),
+            );
+            return;
+        }
+        if options.run_id.is_none() {
+            options.run_id = Some(self.bus.next_run_id("run-gui"));
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let pf = match parallaxe_core::manifest::preflight(&self.registry, &options, now) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(run_id) = options.run_id.as_deref() {
+                    self.registry.revoke_session_grant_for_run(run_id);
+                }
+                self.state.last_command_error = Some(err.to_string());
+                return;
+            }
+        };
+        if force_modal || pf.requires_confirmation {
+            let eff = self.schedule_prefs.effective();
+            let conc = options
+                .max_concurrency
+                .unwrap_or(2)
+                .min(HARD_LIMITS.max_concurrency);
+            self.preflight_modal = Some(preflight_modal::PreflightModalState {
+                open: true,
+                scope_title,
+                options,
+                manifest: pf.manifest,
+                requires_budget_confirm: pf.requires_confirmation,
+                budget_confirmed_checkbox: false,
+                effective_interval_ms: eff.min_interval_ms,
+                effective_batch_size: eff.batch_size,
+                effective_concurrency: conc,
+            });
+        } else {
+            self.start(GuiCommand::RunCheck { options });
+        }
+    }
+
+    fn build_active_scope_options(&self) -> (String, CheckOptions) {
+        let locale = self.state.current_locale();
+        let title = check_panel::active_scope_display(
+            &self.registry,
+            self.scope_mode,
+            &self.selected_profile,
+            &self.checked_targets,
+            locale,
+        );
+        let mut options = if self.scope_mode == check_panel::ScopeMode::Custom
+            && !self.checked_targets.is_empty()
+        {
+            CheckOptions {
+                targets: self.checked_targets.iter().cloned().collect(),
+                ipv4: self.ipv4_only,
+                fast: self.fast_mode,
+                run_id: Some(self.bus.next_run_id("run-gui-custom")),
+                ..Default::default()
+            }
+        } else if self.selected_profile == "full" {
+            CheckOptions {
+                full: true,
+                ipv4: self.ipv4_only,
+                fast: self.fast_mode,
+                run_id: Some(self.bus.next_run_id("run-gui-full")),
+                ..Default::default()
+            }
+        } else {
+            CheckOptions {
+                profile: Some(self.selected_profile.clone()),
+                ipv4: self.ipv4_only,
+                fast: self.fast_mode,
+                run_id: Some(self.bus.next_run_id("run-gui")),
+                ..Default::default()
+            }
+        };
+        self.schedule_prefs.apply_to_options(&mut options);
+        self.apply_network_settings(&mut options);
+        (title, options)
+    }
+
     fn start(&mut self, mut cmd: GuiCommand) {
         if let GuiCommand::RunCheck { options } = &mut cmd {
             if self.registry.distribution_mode() {
@@ -1188,11 +1311,22 @@ impl ParallaxeGuiApp {
             }
         }
         if !self.pending {
+            let run_id_for_cleanup = match &cmd {
+                GuiCommand::RunCheck { options } => options.run_id.clone(),
+                _ => None,
+            };
             self.state.last_command_error = None;
             self.pending = self.bus.send(cmd);
             if !self.pending {
+                if let Some(rid) = run_id_for_cleanup {
+                    self.registry.revoke_session_grant_for_run(&rid);
+                }
                 self.state.last_command_error =
                     Some("后台检测线程不可用，请重新打开应用后重试。".into());
+            }
+        } else if let GuiCommand::RunCheck { options } = &cmd {
+            if let Some(rid) = options.run_id.as_deref() {
+                self.registry.revoke_session_grant_for_run(rid);
             }
         }
     }
@@ -1341,6 +1475,11 @@ impl ParallaxeGuiApp {
         for action in actions {
             match action {
                 UiAction::RunProfile(profile) => {
+                    let title = check_panel::profile_display_label(
+                        &self.registry,
+                        &profile,
+                        self.state.current_locale(),
+                    );
                     let mut options = CheckOptions {
                         profile: Some(profile),
                         ipv4: self.ipv4_only,
@@ -1350,9 +1489,14 @@ impl ParallaxeGuiApp {
                     };
                     self.schedule_prefs.apply_to_options(&mut options);
                     self.apply_network_settings(&mut options);
-                    self.start(GuiCommand::RunCheck { options });
+                    self.start_with_preflight_gate(title, options, false);
                 }
                 UiAction::RunFull => {
+                    let title = check_panel::profile_display_label(
+                        &self.registry,
+                        "full",
+                        self.state.current_locale(),
+                    );
                     let mut options = CheckOptions {
                         full: true,
                         ipv4: self.ipv4_only,
@@ -1362,7 +1506,7 @@ impl ParallaxeGuiApp {
                     };
                     self.schedule_prefs.apply_to_options(&mut options);
                     self.apply_network_settings(&mut options);
-                    self.start(GuiCommand::RunCheck { options });
+                    self.start_with_preflight_gate(title, options, false);
                 }
                 UiAction::RunAuthorizedBundledTargets => {
                     let mut targets = self.registry.authorized_user_target_ids();
@@ -1377,17 +1521,100 @@ impl ParallaxeGuiApp {
                                 .to_string(),
                         );
                     } else {
+                        let title = format!("我的授权版（{} 项）", targets.len());
                         let mut options = CheckOptions {
                             targets,
                             ipv4: self.ipv4_only,
                             fast: self.fast_mode,
                             run_id: Some(self.bus.next_run_id("run-gui-authorized")),
-                            confirm_budget: true,
                             ..Default::default()
                         };
                         self.schedule_prefs.apply_to_options(&mut options);
                         self.apply_network_settings(&mut options);
-                        self.start(GuiCommand::RunCheck { options });
+                        // beta2 A5：授权版也统一经过预算确认审阅，不再静默绕过预算摘要。
+                        self.start_with_preflight_gate(title, options, false);
+                    }
+                }
+                UiAction::OpenPreflight => {
+                    let (title, options) = self.build_active_scope_options();
+                    self.start_with_preflight_gate(title, options, true);
+                }
+                UiAction::ConfirmPreflightRun => {
+                    if let Some(mut modal) = self.preflight_modal.take() {
+                        // 锁定预检快照中的精确选集并标记已确认预算。
+                        modal.options.profile = None;
+                        modal.options.groups.clear();
+                        modal.options.full = false;
+                        modal.options.targets = modal.manifest.selected_ids;
+                        modal.options.confirm_budget = true;
+                        self.start(GuiCommand::RunCheck {
+                            options: modal.options,
+                        });
+                    }
+                }
+                UiAction::ClosePreflightModal => {
+                    if let Some(modal) = self.preflight_modal.take() {
+                        if let Some(rid) = modal.options.run_id.as_deref() {
+                            self.registry.revoke_session_grant_for_run(rid);
+                            self.bus.send(GuiCommand::SyncRegistry {
+                                registry: Box::new(self.registry.clone()),
+                            });
+                        }
+                    }
+                }
+                UiAction::ConfirmUserImportOnlineRun { target_ids } => {
+                    if self.pending {
+                        self.import_view.feedback = Some(Err(
+                            "后台已有正在执行的检测任务，未写入本次一次性许可；请待当前任务结束后再确认。"
+                                .to_string(),
+                        ));
+                    } else if target_ids.is_empty() {
+                        self.import_view.feedback =
+                            Some(Err("当前筛选范围内没有可授权的自定义目标。".to_string()));
+                    } else {
+                        let run_id = self.bus.next_run_id("run-gui-import");
+                        let budget_summary = format!("{} user targets", target_ids.len());
+                        match self.registry.authorize_session_once_for_run(
+                            &target_ids,
+                            true,
+                            Some(run_id.clone()),
+                            300,
+                            Some(budget_summary),
+                        ) {
+                            Ok(grant) => {
+                                self.import_view.feedback = Some(Ok(
+                                    if self.show_technical_details {
+                                        format!(
+                                        "已为运行 {run_id} 绑定一次性会话许可 ({}) 并提交单次检查。",
+                                        grant.grant_id
+                                    )
+                                    } else {
+                                        format!(
+                                            "已完成一次性授权（{} 项）并提交单次在线检测。",
+                                            target_ids.len()
+                                        )
+                                    },
+                                ));
+                                self.bus.send(GuiCommand::SyncRegistry {
+                                    registry: Box::new(self.registry.clone()),
+                                });
+                                let title =
+                                    format!("自定义导入单次授权（{} 项）", target_ids.len());
+                                let mut options = CheckOptions {
+                                    targets: target_ids,
+                                    ipv4: self.ipv4_only,
+                                    fast: self.fast_mode,
+                                    run_id: Some(run_id),
+                                    ..Default::default()
+                                };
+                                self.schedule_prefs.apply_to_options(&mut options);
+                                self.apply_network_settings(&mut options);
+                                self.start_with_preflight_gate(title, options, false);
+                            }
+                            Err(err) => {
+                                self.import_view.feedback = Some(Err(err.to_string()));
+                            }
+                        }
                     }
                 }
                 UiAction::ConfirmDefaultBundleAuth { permanent, indices } => {
@@ -1427,6 +1654,7 @@ impl ParallaxeGuiApp {
                     });
                 }
                 UiAction::RunCustomTargets(explicit) => {
+                    self.prune_stale_checked_targets();
                     let targets = if explicit.is_empty() {
                         self.checked_targets.iter().cloned().collect()
                     } else {
@@ -1436,6 +1664,11 @@ impl ParallaxeGuiApp {
                         self.state.last_command_error =
                             Some("请先在目标目录中勾选至少一个目标".to_string());
                     } else {
+                        let title = translate(
+                            self.state.current_locale(),
+                            "gui.check.scope.custom_active",
+                            &[&targets.len().to_string()],
+                        );
                         let mut options = CheckOptions {
                             targets,
                             ipv4: self.ipv4_only,
@@ -1445,7 +1678,7 @@ impl ParallaxeGuiApp {
                         };
                         self.schedule_prefs.apply_to_options(&mut options);
                         self.apply_network_settings(&mut options);
-                        self.start(GuiCommand::RunCheck { options });
+                        self.start_with_preflight_gate(title, options, false);
                     }
                 }
                 UiAction::RunSingleReprobe(target_id) => {
@@ -1495,6 +1728,7 @@ impl ParallaxeGuiApp {
                     });
                 }
                 UiAction::SyncRegistry => {
+                    self.prune_stale_checked_targets();
                     self.bus.send(GuiCommand::SyncRegistry {
                         registry: Box::new(self.registry.clone()),
                     });
@@ -1585,6 +1819,10 @@ impl ParallaxeGuiApp {
                 }
                 UiAction::SetDensity(mode) => {
                     self.density = mode;
+                    self.state.service_view_mode = match mode {
+                        DensityMode::Minimal => ServiceViewMode::Cards,
+                        DensityMode::Normal => ServiceViewMode::Table,
+                    };
                     if mode == DensityMode::Minimal {
                         self.catalog_drawer_open = false;
                         if self.active_tab == ActiveTab::Services {
@@ -1596,6 +1834,10 @@ impl ParallaxeGuiApp {
                 }
                 UiAction::ToggleDensity => {
                     self.density = self.density.toggle();
+                    self.state.service_view_mode = match self.density {
+                        DensityMode::Minimal => ServiceViewMode::Cards,
+                        DensityMode::Normal => ServiceViewMode::Table,
+                    };
                     if self.density == DensityMode::Minimal {
                         self.catalog_drawer_open = false;
                         if self.active_tab == ActiveTab::Services {
@@ -1627,6 +1869,8 @@ impl ParallaxeGuiApp {
                     self.about_modal_open = !self.about_modal_open;
                 }
                 UiAction::ExportPreview(fmt) => {
+                    self.export_format = fmt;
+                    timeline_view::sync_export_path_extension(&mut self.export_path_input, fmt);
                     if let Some(run) = self.state.active_run() {
                         if let Some(report) = &run.report {
                             let mut copy = report.clone();
@@ -1797,6 +2041,8 @@ impl ParallaxeGuiApp {
                     Some(translate(locale, "gui.ai.f3.rejected_notice", &[]));
             } else if self.guard_view.any_modal_open() {
                 self.guard_view.close_modals();
+            } else if self.preflight_modal.is_some() {
+                actions.push(UiAction::ClosePreflightModal);
             } else if self.about_modal_open {
                 self.about_modal_open = false;
             } else if self.explain_drawer_open {
@@ -1880,9 +2126,11 @@ impl ParallaxeGuiApp {
                             && !self.explain_drawer_open
                             && !self.catalog_drawer_open;
                         if show_cta {
-                            let scope_label = check_panel::profile_display_label(
+                            let scope_label = check_panel::active_scope_display(
                                 &self.registry,
+                                self.scope_mode,
                                 &self.selected_profile,
+                                &self.checked_targets,
                                 locale,
                             );
                             ui.label(
@@ -1909,8 +2157,10 @@ impl ParallaxeGuiApp {
                                     translate(locale, "gui.action.start_check", &[])
                                 };
                                 if btn_filled(ui, p, &cta_label, !self.pending).clicked() {
-                                    actions.push(check_panel::profile_run_action(
+                                    actions.push(check_panel::active_scope_run_action(
+                                        self.scope_mode,
                                         &self.selected_profile,
+                                        &self.checked_targets,
                                     ));
                                 }
                             } else if ui
@@ -1971,7 +2221,11 @@ impl ParallaxeGuiApp {
                         .min_size(egui::vec2(w, 48.0)),
                     );
                     if resp.clicked() {
-                        actions.push(check_panel::profile_run_action(&self.selected_profile));
+                        actions.push(check_panel::active_scope_run_action(
+                            self.scope_mode,
+                            &self.selected_profile,
+                            &self.checked_targets,
+                        ));
                     }
                 });
         }
@@ -2150,6 +2404,58 @@ impl ParallaxeGuiApp {
                 egui::Stroke::new(1.0_f32, p.border_subtle),
             );
         }
+        // beta2 UI：宽屏下右侧分栏展示详情（参考优化1 HTML 原型 `.split.with-detail`），
+        // 保留左侧服务卡片/表格的选中态、筛选与滚动位置；窄屏/紧凑屏仍使用全宽独立详情页。
+        let split_detail_wide = self.explain_drawer_open
+            && !self.catalog_drawer_open
+            && spec.tier == ViewportTier::Wide
+            && matches!(
+                self.active_tab,
+                ActiveTab::Overview | ActiveTab::Services | ActiveTab::Coverage
+            );
+        let visible_order = if self.explain_drawer_open {
+            service_matrix::visible_target_order(
+                &self.registry,
+                &self.state,
+                self.matrix_group_filter.as_deref(),
+            )
+        } else {
+            Vec::new()
+        };
+        if split_detail_wide {
+            let right_panel = egui::SidePanel::right("explain_split_panel")
+                .resizable(true)
+                .default_width(360.0)
+                .min_width(300.0)
+                .max_width(480.0)
+                .frame(egui::Frame::none().fill(p.sidebar).inner_margin(SPACE_4))
+                .show(ctx, |ui| {
+                    explain_drawer::render(
+                        ui,
+                        &self.registry,
+                        &self.state,
+                        self.static_explain.as_ref(),
+                        &visible_order,
+                        self.theme,
+                        false,
+                        self.show_technical_details,
+                        self.show_ip,
+                        &mut actions,
+                    );
+                });
+            let rect = right_panel.response.rect;
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("explain_split_hairline"),
+            ))
+            .line_segment(
+                [
+                    egui::pos2(rect.left() + 0.5, rect.top()),
+                    egui::pos2(rect.left() + 0.5, rect.bottom()),
+                ],
+                egui::Stroke::new(1.0_f32, p.border_subtle),
+            );
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(p.canvas).inner_margin(
                 if ctx.screen_rect().width() < 380.0 {
@@ -2161,12 +2467,13 @@ impl ParallaxeGuiApp {
                 },
             ))
             .show(ctx, |ui| {
-                if self.explain_drawer_open {
+                if self.explain_drawer_open && !split_detail_wide {
                     explain_drawer::render(
                         ui,
                         &self.registry,
                         &self.state,
                         self.static_explain.as_ref(),
+                        &visible_order,
                         self.theme,
                         true,
                         self.show_technical_details,
@@ -2339,6 +2646,15 @@ impl ParallaxeGuiApp {
             &mut self.distribution_mode_confirm_open,
             locale,
             p,
+            &mut actions,
+        );
+        preflight_modal::render(
+            ctx,
+            &self.registry,
+            &mut self.preflight_modal,
+            locale,
+            p,
+            self.show_technical_details,
             &mut actions,
         );
         if self.about_modal_open {
@@ -2595,8 +2911,11 @@ impl ParallaxeGuiApp {
                                 translate(locale, "gui.action.start_check", &[])
                             };
                             if btn_filled(ui, p, &cta_label, !self.pending).clicked() {
-                                actions
-                                    .push(check_panel::profile_run_action(&self.selected_profile));
+                                actions.push(check_panel::active_scope_run_action(
+                                    self.scope_mode,
+                                    &self.selected_profile,
+                                    &self.checked_targets,
+                                ));
                             }
                         }
                         if has_export
@@ -2670,8 +2989,11 @@ impl ParallaxeGuiApp {
                                 translate(locale, "gui.action.start_check", &[])
                             };
                             if btn_filled(ui, p, &cta_label, !self.pending).clicked() {
-                                actions
-                                    .push(check_panel::profile_run_action(&self.selected_profile));
+                                actions.push(check_panel::active_scope_run_action(
+                                    self.scope_mode,
+                                    &self.selected_profile,
+                                    &self.checked_targets,
+                                ));
                             }
                         }
                         if run.is_some_and(|r| r.report.is_some())
@@ -2862,6 +3184,7 @@ impl ParallaxeGuiApp {
                         ui,
                         &self.registry,
                         &mut self.default_bundle,
+                        &mut self.scope_mode,
                         &mut self.selected_profile,
                         &mut self.schedule_prefs,
                         &mut self.pace_panel_open,
@@ -2907,8 +3230,10 @@ impl ParallaxeGuiApp {
                             actions,
                         );
                     }
-                    overview_normal::metrics(ui, p, run, locale, spec.summary_columns);
-                    ui.add_space(SPACE_4);
+                    if self.active_tab == ActiveTab::Overview {
+                        overview_normal::metrics(ui, p, run, locale, spec.summary_columns);
+                        ui.add_space(SPACE_4);
+                    }
                     service_matrix::render(
                         ui,
                         &self.registry,
@@ -2916,6 +3241,7 @@ impl ParallaxeGuiApp {
                         self.theme,
                         spec.tier,
                         &mut self.table_density,
+                        self.active_tab == ActiveTab::Services,
                         self.show_technical_details,
                         self.show_ip,
                         &mut self.matrix_group_filter,
@@ -3017,6 +3343,7 @@ impl ParallaxeGuiApp {
                 ui,
                 &self.state,
                 self.theme,
+                &mut self.export_format,
                 &mut self.export_path_input,
                 self.export_preview.as_ref().map(|(f, t)| (*f, t.as_str())),
                 self.export_status.as_deref(),

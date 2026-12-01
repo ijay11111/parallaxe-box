@@ -11,6 +11,7 @@ pub mod import_panel;
 pub mod overview_minimal;
 pub mod overview_normal;
 pub mod plan;
+pub mod preflight_modal;
 pub mod service_matrix;
 pub mod settings_page;
 #[cfg(not(any(target_os = "android", target_os = "ios", target_arch = "wasm32")))]
@@ -39,6 +40,16 @@ pub enum UiAction {
     RunProfile(String),
     RunFull,
     RunCustomTargets(Vec<String>),
+    /// beta2 F1：打开当前活动选集的纯本地预检弹窗（零网络）。
+    OpenPreflight,
+    /// beta2 A5/F1：确认预检快照并按同一 RunManifest 启动检测。
+    ConfirmPreflightRun,
+    /// 关闭预检弹窗并释放未使用的会话许可。
+    ClosePreflightModal,
+    /// beta2 A3/A4：原子受理用户导入的一次性在线检测（先判忙、再绑定 run_id 许可、再提交）。
+    ConfirmUserImportOnlineRun {
+        target_ids: Vec<String>,
+    },
     RunSingleReprobe(String),
     RunFixture(String),
     RunScenario(OfflineScenario),

@@ -85,12 +85,35 @@ fn plain_timeline_summary(raw: &str) -> String {
         .replace("value=", "值：")
 }
 
+/// 将导出路径的扩展名安全切换为新格式，保留原目录与文件名主体（D1）。
+pub fn sync_export_path_extension(path: &mut String, fmt: ExportFormat) {
+    let trimmed = path.trim();
+    let new_ext = fmt.extension();
+    if trimmed.is_empty() {
+        *path = format!("parallaxe-report.{new_ext}");
+        return;
+    }
+    let pb = PathBuf::from(trimmed);
+    let known = ["md", "txt", "json", "jsonl", "html", "csv"];
+    let has_known_ext = pb
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| known.contains(&e.to_ascii_lowercase().as_str()));
+    let updated = if has_known_ext {
+        pb.with_extension(new_ext)
+    } else {
+        PathBuf::from(format!("{trimmed}.{new_ext}"))
+    };
+    *path = updated.to_string_lossy().to_string();
+}
+
 /// 渲染事件时间线、历史运行切换与报告导出区。
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
     state: &AppState,
     theme: ThemeMode,
+    export_format: &mut ExportFormat,
     export_path_input: &mut String,
     export_preview: Option<(ExportFormat, &str)>,
     export_status: Option<&str>,
@@ -211,47 +234,67 @@ pub fn render(
                 );
             });
         } else {
+            // beta2 D1：统一导出面板——格式与建议扩展名强绑定，切换格式保留目录与主名，只读预览不误导编辑。
+            let all_formats = [
+                ExportFormat::Markdown,
+                ExportFormat::Text,
+                ExportFormat::Json,
+                ExportFormat::Jsonl,
+                ExportFormat::Html,
+                ExportFormat::Csv,
+            ];
+            let mut format_changed = false;
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(SPACE_2, SPACE_2);
-                for fmt in [
-                    ExportFormat::Markdown,
-                    ExportFormat::Text,
-                    ExportFormat::Json,
-                    ExportFormat::Jsonl,
-                    ExportFormat::Html,
-                    ExportFormat::Csv,
-                ] {
-                    let lbl = translate(locale, "gui.export.preview_btn", &[fmt.label()]);
-                    if btn_tonal(ui, p, &lbl, true).clicked() {
-                        *export_path_input = format!("parallaxe-report.{}", fmt.extension());
-                        actions.push(UiAction::ExportPreview(fmt));
+                ui.label(
+                    RichText::new(translate(locale, "gui.export.format_label", &[]))
+                        .size(FONT_META)
+                        .strong()
+                        .color(p.text_secondary),
+                );
+                for fmt in all_formats {
+                    let active = *export_format == fmt;
+                    let lbl = format!("{} (.{})", fmt.label(), fmt.extension());
+                    if ui.selectable_label(active, lbl).clicked() {
+                        *export_format = fmt;
+                        sync_export_path_extension(export_path_input, fmt);
+                        format_changed = true;
                     }
                 }
             });
+            if format_changed {
+                actions.push(UiAction::ExportPreview(*export_format));
+            }
             ui.add_space(SPACE_3);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(SPACE_2, SPACE_2);
                 ui.label(
-                    RichText::new(translate(locale, "gui.export.save_label", &[]))
+                    RichText::new(translate(locale, "gui.export.filename_label", &[]))
                         .size(FONT_META)
                         .color(p.text_secondary),
                 );
-                ui.add(egui::TextEdit::singleline(export_path_input).desired_width(240.0));
-                for fmt in [
-                    ExportFormat::Markdown,
-                    ExportFormat::Text,
-                    ExportFormat::Json,
-                    ExportFormat::Jsonl,
-                    ExportFormat::Html,
-                    ExportFormat::Csv,
-                ] {
-                    let save_lbl = translate(locale, "gui.export.save_btn", &[fmt.extension()]);
-                    if btn_outlined(ui, p, &save_lbl, true).clicked() {
-                        let trimmed = export_path_input.trim();
-                        if !trimmed.is_empty() {
-                            actions.push(UiAction::ExportToFile(fmt, PathBuf::from(trimmed)));
-                        }
+                ui.add(egui::TextEdit::singleline(export_path_input).desired_width(260.0));
+                if btn_tonal(
+                    ui,
+                    p,
+                    &translate(locale, "gui.export.save_single_btn", &[]),
+                    !export_path_input.trim().is_empty(),
+                )
+                .clicked()
+                {
+                    sync_export_path_extension(export_path_input, *export_format);
+                    let trimmed = export_path_input.trim();
+                    if !trimmed.is_empty() {
+                        actions.push(UiAction::ExportToFile(
+                            *export_format,
+                            PathBuf::from(trimmed),
+                        ));
                     }
+                }
+                let preview_btn_lbl =
+                    translate(locale, "gui.export.preview_btn", &[export_format.label()]);
+                if btn_outlined(ui, p, &preview_btn_lbl, true).clicked() {
+                    actions.push(UiAction::ExportPreview(*export_format));
                 }
             });
             if let Some(status) = export_status {
@@ -259,6 +302,13 @@ pub fn render(
                 ui.label(RichText::new(status).size(FONT_META).color(p.info_fg));
             }
             if let Some((fmt, content)) = export_preview {
+                let char_count = content.chars().count();
+                let truncated = char_count > 6000;
+                let snippet: String = if truncated {
+                    content.chars().take(6000).collect()
+                } else {
+                    content.to_string()
+                };
                 ui.add_space(SPACE_2);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = SPACE_2;
@@ -267,33 +317,47 @@ pub fn render(
                     {
                         ui.ctx().copy_text(content.to_string());
                     }
+                    let note = if truncated {
+                        translate(
+                            locale,
+                            "gui.export.truncated_note",
+                            &[&content.len().to_string()],
+                        )
+                    } else {
+                        translate(
+                            locale,
+                            "gui.export.readonly_note",
+                            &[&content.len().to_string()],
+                        )
+                    };
                     ui.label(
-                        RichText::new(format!("{} · {} B", fmt.label(), content.len()))
-                            .monospace()
+                        RichText::new(format!("{} · {note}", fmt.label()))
                             .size(FONT_META)
                             .color(p.text_muted),
                     );
                 });
                 ui.add_space(SPACE_1);
-                egui::CollapsingHeader::new(format!(
-                    "导出预览（{}，{} 字节）",
-                    fmt.label(),
-                    content.len()
-                ))
-                .default_open(true)
-                .show(ui, |ui| {
-                    let snippet: String = content.chars().take(6000).collect();
-                    ScrollArea::vertical()
-                        .id_salt("export_preview_scroll")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut snippet.clone())
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-                });
+                subtle_well_frame(p)
+                    .inner_margin(Margin::same(SPACE_2))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ScrollArea::vertical()
+                            .id_salt("export_preview_scroll")
+                            .max_height(220.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&snippet)
+                                            .monospace()
+                                            .size(FONT_META)
+                                            .color(p.text_primary),
+                                    )
+                                    .selectable(true)
+                                    .wrap(),
+                                );
+                            });
+                    });
             }
         }
     });

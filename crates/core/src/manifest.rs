@@ -64,42 +64,60 @@ pub fn preflight(
         options.full,
     )?;
 
-    let grant_snapshot = registry.active_session_grant_snapshot();
+    let (path, _) = crate::runtime::path_for(options)?;
+    let interface_unsupported = path.bind_status == crate::contracts::BindStatus::Unsupported;
+    let grant_snapshot = registry.active_session_grant_for_run(options.run_id.as_deref(), now);
     let grant_id = grant_snapshot.as_ref().map(|g| g.grant_id.clone());
     let is_full_profile = options.full || options.profile.as_deref() == Some("full");
     let admission_time = crate::state::format_time(now);
 
     let mut admitted_ids = Vec::new();
     let mut skipped = Vec::new();
-    for id in &selection.ids {
-        let target = registry
-            .get(id)
-            .ok_or_else(|| ConfigError::field("selection", format!("未知目标 {id}")))?;
-        let base = registry.admission(target, selection.implicit_default, &admission_time);
-        let admitted = if base.admitted {
-            base
-        } else if let Some(grant) = &grant_snapshot {
-            let sess = registry.check_session_grant_admission(
-                grant,
-                target,
-                selection.implicit_default,
-                is_full_profile,
-            );
-            if sess.admitted {
-                sess
-            } else {
-                base
-            }
-        } else {
-            base
-        };
-        if admitted.admitted {
-            admitted_ids.push(id.clone());
-        } else {
+    if interface_unsupported {
+        for id in &selection.ids {
             skipped.push((
                 id.clone(),
-                admitted.reason.unwrap_or("NO_ADMISSION").to_string(),
+                crate::contracts::reason::UNSUPPORTED_CAPABILITY.to_string(),
             ));
+        }
+    } else {
+        for id in &selection.ids {
+            let target = registry
+                .get(id)
+                .ok_or_else(|| ConfigError::field("selection", format!("未知目标 {id}")))?;
+            let base = registry.admission(target, selection.implicit_default, &admission_time);
+            let admitted = if base.admitted {
+                base
+            } else if let Some(grant) = &grant_snapshot {
+                let sess = registry.check_session_grant_admission(
+                    grant,
+                    target,
+                    selection.implicit_default,
+                    is_full_profile,
+                );
+                if sess.admitted {
+                    sess
+                } else {
+                    base
+                }
+            } else {
+                base
+            };
+            if admitted.admitted {
+                if options.offline_only {
+                    skipped.push((
+                        id.clone(),
+                        crate::contracts::reason::AGENT_OFFLINE_ONLY.to_string(),
+                    ));
+                } else {
+                    admitted_ids.push(id.clone());
+                }
+            } else {
+                skipped.push((
+                    id.clone(),
+                    admitted.reason.unwrap_or("NO_ADMISSION").to_string(),
+                ));
+            }
         }
     }
 

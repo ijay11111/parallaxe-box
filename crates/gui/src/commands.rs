@@ -238,8 +238,17 @@ pub struct CommandBus {
     cancel_tx: tokio::sync::watch::Sender<bool>,
     /// beta2 C2：当前活动 run_id，供取消请求在入队前校验归属。
     active_run_id: Arc<Mutex<Option<String>>>,
+    /// beta2 C2：已入队或正在执行的 run_id 及其取消登记，解决排队期即刻取消与迟到 ack 竞态。
+    cancel_tracker: Arc<Mutex<CancelTracker>>,
     seq_counter: Arc<AtomicU64>,
     _handle: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct CancelTracker {
+    queued_runs: HashSet<String>,
+    cancelled_runs: HashSet<String>,
+    acked_runs: HashSet<String>,
 }
 
 impl CommandBus {
@@ -253,6 +262,8 @@ impl CommandBus {
         let worker_cancel_tx = cancel_tx.clone();
         let active_run_id = Arc::new(Mutex::new(None::<String>));
         let worker_active_run = Arc::clone(&active_run_id);
+        let cancel_tracker = Arc::new(Mutex::new(CancelTracker::default()));
+        let worker_tracker = Arc::clone(&cancel_tracker);
         let seq_counter = Arc::new(AtomicU64::new(1));
         let worker_seq = Arc::clone(&seq_counter);
 
@@ -280,6 +291,7 @@ impl CommandBus {
                     worker_cancel,
                     worker_cancel_tx,
                     worker_active_run,
+                    worker_tracker,
                     worker_seq,
                     wake,
                 ));
@@ -292,6 +304,7 @@ impl CommandBus {
             cancel_flag,
             cancel_tx,
             active_run_id,
+            cancel_tracker,
             seq_counter,
             _handle: handle,
         }
@@ -307,15 +320,36 @@ impl CommandBus {
     /// 提交命令到后台工作线程。
     ///
     /// beta2 C2：取消信号必须**立即**翻转 watch 才能打断正在 await 的 run
-    /// （Worker 在 run 期间无法处理队列消息）。用共享的 active_run_id 校验，
-    /// 只有匹配当前 run 才翻转；旧 run / 未知 run 的迟到取消被忽略。
+    /// （Worker 在 run 期间无法处理队列消息）。同时记录已入队 run_id，
+    /// 排队后立刻取消也会在准备网络之前短路，旧 run / 未知 run 的迟到取消被忽略。
     pub fn send(&self, command: GuiCommand) -> bool {
-        if let GuiCommand::CancelRun { run_id } = &command {
-            let active = self.active_run_id.lock().ok().and_then(|g| g.clone());
-            if active.as_deref() == Some(run_id.as_str()) {
-                self.cancel_flag.store(true, Ordering::SeqCst);
-                let _ = self.cancel_tx.send_replace(true);
+        match &command {
+            GuiCommand::RunCheck { options } => {
+                if let Some(run_id) = &options.run_id {
+                    if let Ok(mut tracker) = self.cancel_tracker.lock() {
+                        tracker.queued_runs.insert(run_id.clone());
+                    }
+                }
             }
+            GuiCommand::CancelRun { run_id } => {
+                let active = self.active_run_id.lock().ok().and_then(|g| g.clone());
+                let is_active = active.as_deref() == Some(run_id.as_str());
+                let is_queued = self
+                    .cancel_tracker
+                    .lock()
+                    .ok()
+                    .is_some_and(|t| t.queued_runs.contains(run_id));
+                if is_active || is_queued {
+                    if let Ok(mut tracker) = self.cancel_tracker.lock() {
+                        tracker.cancelled_runs.insert(run_id.clone());
+                    }
+                }
+                if is_active {
+                    self.cancel_flag.store(true, Ordering::SeqCst);
+                    let _ = self.cancel_tx.send_replace(true);
+                }
+            }
+            _ => {}
         }
         self.tx.send(command).is_ok()
     }
@@ -347,6 +381,7 @@ async fn worker_loop(
     cancel_flag: Arc<AtomicBool>,
     cancel_tx: tokio::sync::watch::Sender<bool>,
     active_run_id: Arc<Mutex<Option<String>>>,
+    cancel_tracker: Arc<Mutex<CancelTracker>>,
     seq_counter: Arc<AtomicU64>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
@@ -399,33 +434,54 @@ async fn worker_loop(
                 }
             }
             GuiCommand::CancelRun { run_id } => {
-                // beta2 C2：只有匹配当前活动 run 才翻转取消信号；
-                // 旧 run / 未知 run / 重复取消不会误伤新一轮。
-                let matched = active_run_id.lock().ok().and_then(|g| g.clone()).as_deref()
+                // beta2 C2：准确区分「已派发取消」「重复取消」「run_id 不匹配」。
+                // 因为 CancelRun 在 RunCheck 期间由 CommandBus::send 同步翻转 watch 并在结束后才出队，
+                // 所以需要结合 cancel_tracker 判断首次取消是否已经生效，不再误报 MISMATCH。
+                let active_matched = active_run_id.lock().ok().and_then(|g| g.clone()).as_deref()
                     == Some(run_id.as_str());
-                let status: &'static str = if !matched {
-                    "CANCEL_RUN_ID_MISMATCH"
-                } else if cancel_flag.load(Ordering::SeqCst) {
-                    "CANCEL_ALREADY_REQUESTED"
+                let status: &'static str = if let Ok(mut tracker) = cancel_tracker.lock() {
+                    if tracker.acked_runs.contains(&run_id) {
+                        "CANCEL_ALREADY_REQUESTED"
+                    } else if tracker.cancelled_runs.contains(&run_id) || active_matched {
+                        tracker.acked_runs.insert(run_id.clone());
+                        if active_matched {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            let _ = cancel_tx.send_replace(true);
+                        }
+                        "CANCEL_SIGNAL_DISPATCHED"
+                    } else {
+                        "CANCEL_RUN_ID_MISMATCH"
+                    }
                 } else {
-                    cancel_flag.store(true, Ordering::SeqCst);
-                    let _ = cancel_tx.send_replace(true);
-                    "CANCEL_SIGNAL_DISPATCHED"
+                    "CANCEL_RUN_ID_MISMATCH"
                 };
                 send(WorkerMessage::CancelAck { run_id, status });
             }
             GuiCommand::RunCheck { mut options } => {
                 cancel_flag.store(false, Ordering::SeqCst);
                 let _ = cancel_tx.send_replace(false);
-                let cancel_rx = cancel_tx.subscribe();
+                let mut cancel_rx = cancel_tx.subscribe();
                 if options.run_id.is_none() {
                     let n = seq_counter.fetch_add(1, Ordering::SeqCst);
                     let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
                     options.run_id = Some(format!("run-gui-{nanos}-{n}"));
                 }
+                let run_id = options.run_id.clone().unwrap_or_default();
+                let pre_cancelled = cancel_tracker.lock().ok().is_some_and(|mut t| {
+                    t.queued_runs.remove(&run_id);
+                    t.cancelled_runs.contains(&run_id)
+                });
+                if pre_cancelled {
+                    // beta2 A2/C2/A4：排队期间即被取消 → 零网络准备、立即撤销绑定许可。
+                    registry.revoke_session_grant_for_run(&run_id);
+                    send(WorkerMessage::CommandError(
+                        "本次检测在启动前已取消（零发包）".to_string(),
+                    ));
+                    continue;
+                }
                 // beta2 C2：登记活动 run；只有它的取消请求会被接受。
                 if let Ok(mut guard) = active_run_id.lock() {
-                    *guard = options.run_id.clone();
+                    *guard = Some(run_id.clone());
                 }
                 let transport: Option<Arc<dyn Transport>> = if options.fixture.is_some() {
                     None
@@ -435,6 +491,7 @@ async fn worker_loop(
                     let preflight = match runtime::preflight_gate(&registry, &options) {
                         Ok(p) => p,
                         Err(err) => {
+                            registry.revoke_session_grant_for_run(&run_id);
                             send(WorkerMessage::CommandError(err.to_string()));
                             if let Ok(mut guard) = active_run_id.lock() {
                                 *guard = None;
@@ -442,17 +499,32 @@ async fn worker_loop(
                             continue;
                         }
                     };
-                    let prep =
-                        match runtime::prepare_network_for(&preflight.manifest, &options).await {
-                            Ok(prep) => prep,
-                            Err(err) => {
-                                send(WorkerMessage::CommandError(err.to_string()));
-                                if let Ok(mut guard) = active_run_id.lock() {
-                                    *guard = None;
-                                }
-                                continue;
+                    // beta2 C2：网络准备阶段也监听取消信号，避免准备期无法打断。
+                    let prep = tokio::select! {
+                        res = runtime::prepare_network_for(&preflight.manifest, &options) => Some(res),
+                        _ = cancel_rx.changed() => None,
+                    };
+                    let Some(prep_res) = prep else {
+                        registry.revoke_session_grant_for_run(&run_id);
+                        send(WorkerMessage::CommandError(
+                            "网络路径准备阶段已取消".to_string(),
+                        ));
+                        if let Ok(mut guard) = active_run_id.lock() {
+                            *guard = None;
+                        }
+                        continue;
+                    };
+                    let prep = match prep_res {
+                        Ok(prep) => prep,
+                        Err(err) => {
+                            registry.revoke_session_grant_for_run(&run_id);
+                            send(WorkerMessage::CommandError(err.to_string()));
+                            if let Ok(mut guard) = active_run_id.lock() {
+                                *guard = None;
                             }
-                        };
+                            continue;
+                        }
+                    };
                     options.proxy_path = Some(prep.path_label);
                     options.proxy_note = Some(prep.note);
                     match HttpTransport::new(prep.default_proxy, None) {
@@ -461,6 +533,7 @@ async fn worker_loop(
                             address_context.1.clone(),
                         )) as Arc<dyn Transport>),
                         Err(err) => {
+                            registry.revoke_session_grant_for_run(&run_id);
                             send(WorkerMessage::CommandError(err));
                             if let Ok(mut guard) = active_run_id.lock() {
                                 *guard = None;
@@ -499,7 +572,10 @@ async fn worker_loop(
                             .map(|r| (r.target, r.destination))
                             .collect(),
                     )),
-                    Err(err) => send(WorkerMessage::CommandError(err.to_string())),
+                    Err(err) => {
+                        registry.revoke_session_grant_for_run(&run_id);
+                        send(WorkerMessage::CommandError(err.to_string()));
+                    }
                 }
                 if let Ok(mut guard) = active_run_id.lock() {
                     *guard = None;

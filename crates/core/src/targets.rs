@@ -1914,6 +1914,15 @@ pub struct SessionGrant {
     pub confirmed_at: String,
     pub prompt_summary: String,
     pub targets: BTreeMap<String, SessionTargetGrant>,
+    /// beta2 A4：绑定的目标运行 ID（为空时兼容旧调用方，非空时仅允许匹配 run 消费）。
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// beta2 A4：许可过期时间（RFC3339 UTC），过期自动失效不得被后续运行滞留消费。
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// beta2 A4：与预检绑定的预算摘要。
+    #[serde(default)]
+    pub budget_summary: Option<String>,
 }
 
 /// 一次性会话许可中的单目标绑定。
@@ -2697,7 +2706,7 @@ impl Registry {
         Ok(meta)
     }
 
-    /// 移除一个用户目标（含其规则作用域），并重建 ID 索引。
+    /// 移除一个用户目标（含其规则作用域），并回收无引用的用户自定义规则、重建 ID 索引。
     fn remove_user_target_entry(&mut self, id: &str) {
         if let Some(idx) = self.by_id.remove(id) {
             if idx < self.entries.len() {
@@ -2708,6 +2717,20 @@ impl Registry {
         self.authorized_user_targets.remove(id);
         for rule in &mut self.rules.rules {
             rule.applies_to.retain(|scope| scope.target_id != id);
+        }
+        // beta2 E4：回收仅属于用户且不再被任何作用域引用的自定义规则（绝不触碰内置规则）。
+        let mut orphan_user_rules = HashSet::new();
+        for rule in &self.rules.rules {
+            if self.user_rules.contains_key(&rule.id) && rule.applies_to.is_empty() {
+                orphan_user_rules.insert(rule.id.clone());
+            }
+        }
+        if !orphan_user_rules.is_empty() {
+            self.rules
+                .rules
+                .retain(|rule| !orphan_user_rules.contains(&rule.id));
+            self.user_rules
+                .retain(|rule_id, _| !orphan_user_rules.contains(rule_id));
         }
         self.by_id = self
             .entries
@@ -2814,6 +2837,19 @@ impl Registry {
         target_ids: &[String],
         user_confirmed: bool,
     ) -> Result<SessionGrant, ConfigError> {
+        self.authorize_session_once_for_run(target_ids, user_confirmed, None, 300, None)
+    }
+
+    /// beta2 A4：绑定 run_id、过期时长与预算摘要的一次性会话许可；
+    /// 过期或 run_id 不匹配时拒绝消费，避免忙碌/失败后滞留到下一轮。
+    pub fn authorize_session_once_for_run(
+        &self,
+        target_ids: &[String],
+        user_confirmed: bool,
+        run_id: Option<String>,
+        ttl_secs: i64,
+        budget_summary: Option<String>,
+    ) -> Result<SessionGrant, ConfigError> {
         if !user_confirmed {
             return Err(ConfigError::field(
                 "session_grant",
@@ -2823,6 +2859,9 @@ impl Registry {
         let prompt_summary = self.build_session_confirmation_prompt(target_ids)?;
         let now = time::OffsetDateTime::now_utc();
         let confirmed_at = crate::state::format_time(now);
+        let expires_at = Some(crate::state::format_time(
+            now + time::Duration::seconds(ttl_secs.max(1)),
+        ));
         let grant_id = format!("session-grant-{}", now.unix_timestamp_nanos());
         let mut targets = BTreeMap::new();
         for id in target_ids {
@@ -2866,6 +2905,9 @@ impl Registry {
             confirmed_at,
             prompt_summary,
             targets,
+            run_id,
+            expires_at,
+            budget_summary,
         };
         if let Ok(mut slot) = self.active_session_grant.lock() {
             *slot = Some(grant.clone());
@@ -3173,6 +3215,37 @@ impl Registry {
             .and_then(|mut slot| slot.take())
     }
 
+    /// beta2 A4：按 run_id 与有效期原子取出一次性许可；
+    /// - 已过期的许可直接销毁并返回 None；
+    /// - 绑定了其他 run_id 的许可不被当前 run 误消费；
+    /// - 未绑定 run_id 的兼容许可仍可一次性取出。
+    pub fn take_session_grant_for_run(
+        &self,
+        run_id: &str,
+        now: time::OffsetDateTime,
+    ) -> Option<SessionGrant> {
+        let mut slot = self.active_session_grant.lock().ok()?;
+        let expired = slot
+            .as_ref()
+            .and_then(|g| g.expires_at.as_deref())
+            .and_then(|ts| {
+                time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .is_some_and(|exp| exp < now);
+        if expired {
+            *slot = None;
+            return None;
+        }
+        let matches_run = slot
+            .as_ref()
+            .is_some_and(|g| g.run_id.as_deref().map_or(true, |bound| bound == run_id));
+        if matches_run {
+            slot.take()
+        } else {
+            None
+        }
+    }
+
     /// 查看当前是否有待消费的一次性会话许可快照。
     pub fn active_session_grant_snapshot(&self) -> Option<SessionGrant> {
         self.active_session_grant
@@ -3181,10 +3254,46 @@ impl Registry {
             .and_then(|slot| slot.clone())
     }
 
+    /// beta2 A4：只读查看对指定 run_id 有效且未过期的一次性许可快照（不消费）。
+    pub fn active_session_grant_for_run(
+        &self,
+        run_id: Option<&str>,
+        now: time::OffsetDateTime,
+    ) -> Option<SessionGrant> {
+        let grant = self.active_session_grant_snapshot()?;
+        if let Some(ts) = grant.expires_at.as_deref() {
+            if let Ok(exp) =
+                time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+            {
+                if exp < now {
+                    return None;
+                }
+            }
+        }
+        if let Some(bound) = grant.run_id.as_deref() {
+            if run_id != Some(bound) {
+                return None;
+            }
+        }
+        Some(grant)
+    }
+
     /// F3：立即撤销当前尚未消费的一次性会话许可。
     pub fn revoke_session_grant(&self) {
         if let Ok(mut slot) = self.active_session_grant.lock() {
             *slot = None;
+        }
+    }
+
+    /// beta2 A4：若当前待消费许可绑定了指定 run_id，则撤销它（用于准备失败/忙碌/取消清理）。
+    pub fn revoke_session_grant_for_run(&self, run_id: &str) {
+        if let Ok(mut slot) = self.active_session_grant.lock() {
+            if slot
+                .as_ref()
+                .is_some_and(|g| g.run_id.as_deref() == Some(run_id))
+            {
+                *slot = None;
+            }
         }
     }
 

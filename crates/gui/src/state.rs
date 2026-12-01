@@ -245,6 +245,32 @@ impl RunView {
     }
 }
 
+/// 服务结果页顶部 4 卡状态快捷筛选桶（参考优化1原型，不改变全局统计）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceFilterBucket {
+    #[default]
+    All,
+    Attention,
+    Ok,
+    IdleOrSkipped,
+}
+
+/// 服务结果排序口径（运行中默认选集顺序，结束后可切异常优先）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceSortOrder {
+    #[default]
+    AttentionFirst,
+    SelectionOrder,
+}
+
+/// 服务结果视图形态（极简卡片 / 完整列表，共享同一筛选/排序/详情上下文）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceViewMode {
+    Cards,
+    #[default]
+    Table,
+}
+
 /// 顶层 GUI 事件状态机（无头可测）。
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
@@ -255,10 +281,16 @@ pub struct AppState {
     pub active_run_id: Option<String>,
     /// 当前选中的目标 ID（供右侧证据解释抽屉显示）。
     pub selected_target_id: Option<String>,
-    /// 列表筛选：状态（None 表示全部；不影响顶部固定全局摘要）。
+    /// 列表筛选：快捷状态桶（全部 / 需关注 / 通过 / 待测或跳过）。
+    pub filter_bucket: ServiceFilterBucket,
+    /// 列表筛选：精确 9 态（None 表示不限；不影响顶部固定全局摘要）。
     pub filter_state: Option<State>,
-    /// 列表筛选：关键字（仅过滤列表行，不影响全局冲突/UNKNOWN 摘要）。
+    /// 列表筛选：关键字（匹配服务名、目标 ID、地区码、原因；不影响全局统计）。
     pub search_query: String,
+    /// 列表排序：异常优先 / 选集顺序。
+    pub sort_order: ServiceSortOrder,
+    /// 服务结果展示形态（极简卡片 vs 完整列表）。
+    pub service_view_mode: ServiceViewMode,
     /// 最近一次命令级脱敏错误（run 之外，如非法参数）。
     pub last_command_error: Option<String>,
     /// 当前界面语言（与主题/密度正交，仅影响界面文案，绝不改变机器码或判定）。
@@ -313,21 +345,41 @@ impl AppState {
 
     /// 清除所有列表筛选。
     pub fn clear_filters(&mut self) {
+        self.filter_bucket = ServiceFilterBucket::All;
         self.filter_state = None;
         self.search_query.clear();
     }
 
     /// 是否有生效的列表筛选。
     pub fn has_active_filters(&self) -> bool {
-        self.filter_state.is_some() || !self.search_query.trim().is_empty()
+        self.filter_bucket != ServiceFilterBucket::All
+            || self.filter_state.is_some()
+            || !self.search_query.trim().is_empty()
     }
 
-    /// 过滤后的结果列表（仅用于表格显示；绝不用于顶部统计）。
+    /// 过滤后的结果列表（仅用于表格/卡片显示；绝不用于顶部统计）。
     pub fn filtered_results<'a>(&self, run: &'a RunView) -> Vec<&'a ResultRecord> {
         let query = self.search_query.trim().to_ascii_lowercase();
         run.ordered_results()
             .into_iter()
             .filter(|result| {
+                match self.filter_bucket {
+                    ServiceFilterBucket::All => {}
+                    ServiceFilterBucket::Ok => {
+                        if result.state != State::Ok {
+                            return false;
+                        }
+                    }
+                    ServiceFilterBucket::Attention => {
+                        if result.state == State::Ok {
+                            return false;
+                        }
+                    }
+                    ServiceFilterBucket::IdleOrSkipped => {
+                        // 已产出结果项不属于未测/跳过桶（除非后续需要展示未测跳过项，由视图层单独并入）
+                        return false;
+                    }
+                }
                 if let Some(state) = self.filter_state {
                     if result.state != state {
                         return false;
@@ -335,6 +387,9 @@ impl AppState {
                 }
                 if !query.is_empty() {
                     let hit_id = result.target.to_ascii_lowercase().contains(&query);
+                    let hit_display = crate::views::service_matrix::service_name(&result.target)
+                        .to_ascii_lowercase()
+                        .contains(&query);
                     let hit_reason = result
                         .reason
                         .as_deref()
@@ -344,7 +399,7 @@ impl AppState {
                         .observed_country
                         .as_deref()
                         .is_some_and(|c| c.to_ascii_lowercase().contains(&query));
-                    if !hit_id && !hit_reason && !hit_country {
+                    if !hit_id && !hit_display && !hit_reason && !hit_country {
                         return false;
                     }
                 }

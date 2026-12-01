@@ -68,6 +68,9 @@ pub struct CheckOptions {
     pub node_sweep: bool,
     /// Optional live pause/resume handle scoped to this run.
     pub qos_control: Option<probe::QosControl>,
+    /// beta2 A6：显式离线执行模式（如 Agent 本地 check 不建立网络传输端口）；
+    /// 跳过在线准入并产出同结构零网络报告，而非报「缺少传输端口」。
+    pub offline_only: bool,
     pub run_id: Option<String>,
 }
 
@@ -83,7 +86,9 @@ fn next_run_id(now: OffsetDateTime) -> String {
     format!("run-{nanos}")
 }
 
-fn path_for(options: &CheckOptions) -> Result<(Path, Option<PathDiagnostic>), ConfigError> {
+pub(crate) fn path_for(
+    options: &CheckOptions,
+) -> Result<(Path, Option<PathDiagnostic>), ConfigError> {
     let mut path = Path::system(if options.proxy_path.is_some() {
         "path-proxy-plan"
     } else if options.proxy.is_some() {
@@ -605,8 +610,8 @@ pub async fn run_check_streaming(
     let mut skipped: Vec<(String, String)> = Vec::new();
     let mut reasons: HashMap<String, String> = HashMap::new();
     let admission_time = crate::state::format_time(now);
-    // F3：原子取出一次性会话级许可（消费即失效，绝不延续至下次运行）
-    let one_time_session_grant = registry.take_session_grant();
+    // F3 + beta2 A4：按 run_id 与有效期原子取出一次性会话许可（消费即失效，绝不滞留至下次运行）。
+    let one_time_session_grant = registry.take_session_grant_for_run(&run_id, now);
     let is_full_profile = options.full || options.profile.as_deref() == Some("full");
     for id in &selected_ids {
         let target = registry
@@ -642,7 +647,13 @@ pub async fn run_check_streaming(
             }
         };
         if admission.admitted {
-            admitted_ids.push(id.clone());
+            if options.offline_only {
+                let reason_text = reason::AGENT_OFFLINE_ONLY.to_string();
+                skipped.push((id.clone(), reason_text.clone()));
+                reasons.insert(id.clone(), reason_text);
+            } else {
+                admitted_ids.push(id.clone());
+            }
         } else {
             let reason_text = admission.reason.unwrap_or(reason::NO_ADMISSION).to_string();
             skipped.push((id.clone(), reason_text.clone()));
@@ -672,7 +683,11 @@ pub async fn run_check_streaming(
             reasons.insert(id.clone(), reason::UNSUPPORTED_CAPABILITY.to_string());
         }
     }
-    // beta2 C3：到这一步运行已被受理（准入与预算均通过），才发 RunStarted。
+    // beta2 C3：缺少传输端口必须在 RunStarted 之前拒绝，避免发出无终态事件流。
+    if !interface_unsupported && !admitted_ids.is_empty() && transport.is_none() {
+        return Err(ConfigError::field("check", "缺少传输端口"));
+    }
+    // beta2 C3：到这一步运行已被受理（准入、预算与传输端口均通过），才发 RunStarted。
     log.run_started(
         "ONLINE",
         selection.profile.as_deref(),

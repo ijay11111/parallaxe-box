@@ -53,6 +53,8 @@ pub fn render(
     };
 
     let selected_uncovered_count = cov.uncovered.iter().filter(|u| u.selected).count();
+    let unselected_catalog_count = cov.uncovered.len().saturating_sub(selected_uncovered_count);
+    let locale = state.current_locale();
 
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -73,7 +75,7 @@ pub fn render(
             );
             render_pill(
                 ui,
-                &format!("选中 {}", cov.selected_count),
+                &format!("本轮选中 {}", cov.selected_count),
                 p.info_fg,
                 p.info_bg,
                 p.info_fg,
@@ -85,13 +87,23 @@ pub fn render(
                 p.accent_soft,
                 p.accent,
             );
-            render_pill(
-                ui,
-                &format!("未覆盖 {} (已选未测 {})", cov.uncovered.len(), selected_uncovered_count),
-                p.warning_fg,
-                p.warning_bg,
-                p.warning_fg,
+            // beta2 C6：仅「已选未测 > 0」用告警色；目录其余未选保持中性色，避免单目标演示把 134 项未选画成大号告警。
+            let sel_uncov_lbl = parallaxe_core::i18n::translate(
+                locale,
+                "gui.coverage.selected_uncovered",
+                &[&selected_uncovered_count.to_string()],
             );
+            if selected_uncovered_count > 0 {
+                render_pill(ui, &sel_uncov_lbl, p.warning_fg, p.warning_bg, p.warning_fg);
+            } else {
+                render_pill(ui, &sel_uncov_lbl, p.text_secondary, p.card_alt, p.border);
+            }
+            let cat_unsel_lbl = parallaxe_core::i18n::translate(
+                locale,
+                "gui.coverage.catalog_unselected",
+                &[&unselected_catalog_count.to_string()],
+            );
+            render_pill(ui, &cat_unsel_lbl, p.text_muted, p.card_alt, p.border_subtle);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.checkbox(only_selected_uncovered, "未覆盖栏仅看「本次已选」项");
             });

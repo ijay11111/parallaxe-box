@@ -34,6 +34,43 @@ pub const SECONDARY_PROFILES: [&str; 1] = ["full"];
 /// 全部支持的内置 profile ID 列表（仅三个：简单 16 / Google 全服务 / 全部）。
 pub const ALL_PROFILE_IDS: [&str; 3] = ["simple", "google-all", "full"];
 
+/// beta2 F1：检测范围互斥模式（预设 vs 自选），切换时保留自选草稿，确保所有启动入口绑定同一份选集。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScopeMode {
+    #[default]
+    Preset,
+    Custom,
+}
+
+/// 生成当前活动检测范围的统一展示文案（所有主 CTA 与底栏共用同一口径）。
+pub fn active_scope_display(
+    registry: &Registry,
+    scope_mode: ScopeMode,
+    selected_profile: &str,
+    checked_targets: &BTreeSet<String>,
+    locale: Locale,
+) -> String {
+    if scope_mode == ScopeMode::Custom && !checked_targets.is_empty() {
+        let cnt = checked_targets.len().to_string();
+        translate(locale, "gui.check.scope.custom_active", &[&cnt])
+    } else {
+        profile_display_label(registry, selected_profile, locale)
+    }
+}
+
+/// 生成当前活动检测范围对应的统一执行意图（消除主按钮与「检测已选」分裂）。
+pub fn active_scope_run_action(
+    scope_mode: ScopeMode,
+    selected_profile: &str,
+    checked_targets: &BTreeSet<String>,
+) -> UiAction {
+    if scope_mode == ScopeMode::Custom && !checked_targets.is_empty() {
+        UiAction::RunCustomTargets(checked_targets.iter().cloned().collect())
+    } else {
+        profile_run_action(selected_profile)
+    }
+}
+
 /// 动态计算某个 profile 实际包含的目标数量（与核心 `Registry::select` 完全同源）。
 pub fn profile_target_count(registry: &Registry, profile_id: &str) -> usize {
     registry
@@ -321,6 +358,7 @@ pub fn render_check_card(
     ui: &mut Ui,
     registry: &Registry,
     default_bundle: &mut crate::views::default_bundle_panel::DefaultBundleState,
+    scope_mode: &mut ScopeMode,
     selected_profile: &mut String,
     schedule_prefs: &mut SchedulePrefs,
     pace_panel_open: &mut bool,
@@ -349,9 +387,13 @@ pub fn render_check_card(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            // ── 区域 1：检查范围选择（问题 1）+ 桌面端唯一主 CTA ─────────────────────
+            // ── 区域 1：检查范围选择（F1 预设/自选互斥，保留自选草稿） ─────────────────
             let draw_scope_controls =
-                |ui: &mut Ui, selected_profile: &mut String, profile_changed: &mut bool| {
+                |ui: &mut Ui,
+                 scope_mode: &mut ScopeMode,
+                 selected_profile: &mut String,
+                 profile_changed: &mut bool,
+                 actions: &mut Vec<UiAction>| {
                     ui.label(
                         RichText::new(translate(locale, "gui.check.scope_label", &[]))
                             .size(FONT_TITLE)
@@ -360,15 +402,27 @@ pub fn render_check_card(
                     );
                     for pid in PRIMARY_PROFILES {
                         let lbl = profile_display_label(registry, pid, locale);
-                        let active = *selected_profile == pid;
+                        let active = *scope_mode == ScopeMode::Preset && *selected_profile == pid;
                         if scope_chip(ui, p, &lbl, active, is_narrow).clicked() {
+                            *scope_mode = ScopeMode::Preset;
                             *selected_profile = pid.to_string();
                             *profile_changed = true;
                         }
                     }
+                    if !checked_targets.is_empty() {
+                        let custom_lbl = translate(
+                            locale,
+                            "gui.check.scope.custom_active",
+                            &[&checked_targets.len().to_string()],
+                        );
+                        let active = *scope_mode == ScopeMode::Custom;
+                        if scope_chip(ui, p, &custom_lbl, active, is_narrow).clicked() {
+                            *scope_mode = ScopeMode::Custom;
+                        }
+                    }
                     let secondary_selected = SECONDARY_PROFILES
                         .iter()
-                        .find(|&&id| *selected_profile == id)
+                        .find(|&&id| *scope_mode == ScopeMode::Preset && *selected_profile == id)
                         .map(|&id| profile_display_label(registry, id, locale))
                         .unwrap_or_else(|| translate(locale, "gui.check.more_profiles", &[]));
                     egui::ComboBox::from_id_salt("check_page_more_profiles")
@@ -376,17 +430,36 @@ pub fn render_check_card(
                         .show_ui(ui, |ui| {
                             for pid in ALL_PROFILE_IDS {
                                 let lbl = profile_display_label(registry, pid, locale);
-                                if ui.selectable_label(*selected_profile == pid, lbl).clicked() {
+                                let selected =
+                                    *scope_mode == ScopeMode::Preset && *selected_profile == pid;
+                                if ui.selectable_label(selected, lbl).clicked() {
+                                    *scope_mode = ScopeMode::Preset;
                                     *selected_profile = pid.to_string();
                                     *profile_changed = true;
                                 }
                             }
                         });
+                    if btn_outlined(
+                        ui,
+                        p,
+                        &translate(locale, "gui.preflight.open_btn", &[]),
+                        !pending,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::OpenPreflight);
+                    }
                 };
             if !is_narrow && ui.available_width() >= 760.0 {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = SPACE_2;
-                    draw_scope_controls(ui, selected_profile, &mut outcome.profile_changed);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                    draw_scope_controls(
+                        ui,
+                        scope_mode,
+                        selected_profile,
+                        &mut outcome.profile_changed,
+                        actions,
+                    );
                     crate::views::default_bundle_panel::render_scope_entry(
                         ui,
                         registry,
@@ -409,7 +482,9 @@ pub fn render_check_card(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let secondary_selected = SECONDARY_PROFILES
                             .iter()
-                            .find(|&&id| *selected_profile == id)
+                            .find(|&&id| {
+                                *scope_mode == ScopeMode::Preset && *selected_profile == id
+                            })
                             .map(|&id| profile_display_label(registry, id, locale))
                             .unwrap_or_else(|| translate(locale, "gui.check.more_profiles", &[]));
                         egui::ComboBox::from_id_salt("check_page_more_profiles")
@@ -417,8 +492,10 @@ pub fn render_check_card(
                             .show_ui(ui, |ui| {
                                 for pid in ALL_PROFILE_IDS {
                                     let lbl = profile_display_label(registry, pid, locale);
-                                    if ui.selectable_label(*selected_profile == pid, lbl).clicked()
-                                    {
+                                    let selected = *scope_mode == ScopeMode::Preset
+                                        && *selected_profile == pid;
+                                    if ui.selectable_label(selected, lbl).clicked() {
+                                        *scope_mode = ScopeMode::Preset;
                                         *selected_profile = pid.to_string();
                                         outcome.profile_changed = true;
                                     }
@@ -430,7 +507,7 @@ pub fn render_check_card(
                 crate::theme::spaced_columns(ui, 2, SPACE_2, |col_ui, idx| {
                     let pid = PRIMARY_PROFILES[idx];
                     let lbl = profile_display_label(registry, pid, locale);
-                    let active = *selected_profile == pid;
+                    let active = *scope_mode == ScopeMode::Preset && *selected_profile == pid;
                     let (fill, stroke, fg) = if active {
                         (p.accent_soft, Stroke::new(1.0_f32, p.accent), p.accent)
                     } else {
@@ -450,12 +527,36 @@ pub fn render_check_card(
                         .on_hover_text(&lbl)
                         .clicked()
                     {
+                        *scope_mode = ScopeMode::Preset;
                         *selected_profile = pid.to_string();
                         outcome.profile_changed = true;
                     }
                 });
                 ui.add_space(SPACE_1);
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                    if !checked_targets.is_empty() {
+                        let custom_lbl = translate(
+                            locale,
+                            "gui.check.scope.custom_active",
+                            &[&checked_targets.len().to_string()],
+                        );
+                        if scope_chip(ui, p, &custom_lbl, *scope_mode == ScopeMode::Custom, true)
+                            .clicked()
+                        {
+                            *scope_mode = ScopeMode::Custom;
+                        }
+                    }
+                    if btn_outlined(
+                        ui,
+                        p,
+                        &translate(locale, "gui.preflight.open_btn", &[]),
+                        !pending,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::OpenPreflight);
+                    }
                     crate::views::default_bundle_panel::render_scope_entry(
                         ui,
                         registry,
@@ -468,7 +569,13 @@ pub fn render_check_card(
             } else {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_2);
-                    draw_scope_controls(ui, selected_profile, &mut outcome.profile_changed);
+                    draw_scope_controls(
+                        ui,
+                        scope_mode,
+                        selected_profile,
+                        &mut outcome.profile_changed,
+                        actions,
+                    );
                     crate::views::default_bundle_panel::render_scope_entry(
                         ui,
                         registry,
@@ -587,12 +694,13 @@ pub fn render_check_card(
                     }
                 });
 
-            // ── 区域 3：独立可滚动目标分组列表（补充 A + 问题 2 自定义分组展示）────────
+            // ── 区域 3：独立可滚动目标分组列表（补充 A + F1 组头三态复选与搜索批选）─────
             if groups_open {
                 ui.add_space(SPACE_2);
                 render_scrollable_target_groups(
                     ui,
                     registry,
+                    scope_mode,
                     selected_profile,
                     group_search,
                     show_all_groups,
@@ -638,6 +746,7 @@ fn scope_chip(
 fn render_scrollable_target_groups(
     ui: &mut Ui,
     registry: &Registry,
+    scope_mode: &mut ScopeMode,
     selected_profile: &str,
     group_search: &mut String,
     show_all_groups: &mut bool,
@@ -821,6 +930,60 @@ fn render_scrollable_target_groups(
         }
     }
 
+    // 收集当前搜索可见的所有目标 ID（供显式「批选搜索结果」按钮使用；搜索本身绝不隐式改动选集）
+    let mut visible_search_ids: BTreeSet<String> = BTreeSet::new();
+    if !query.is_empty() {
+        for items in user_grouped.values() {
+            for t in items {
+                visible_search_ids.insert(t.id().to_string());
+            }
+        }
+        for grp in &builtin_groups {
+            for t in &grp.items {
+                visible_search_ids.insert(t.id().to_string());
+            }
+        }
+        if !visible_search_ids.is_empty() {
+            let match_cnt = visible_search_ids.len().to_string();
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                if btn_tonal(
+                    ui,
+                    p,
+                    &translate(locale, "gui.check.groups.select_matches", &[&match_cnt]),
+                    true,
+                )
+                .clicked()
+                {
+                    for id in &visible_search_ids {
+                        checked_targets.insert(id.clone());
+                    }
+                    *scope_mode = ScopeMode::Custom;
+                }
+                if btn_outlined(
+                    ui,
+                    p,
+                    &translate(locale, "gui.check.groups.deselect_matches", &[]),
+                    visible_search_ids
+                        .iter()
+                        .any(|id| checked_targets.contains(id)),
+                )
+                .clicked()
+                {
+                    for id in &visible_search_ids {
+                        checked_targets.remove(id);
+                    }
+                    if checked_targets.is_empty() {
+                        *scope_mode = ScopeMode::Preset;
+                    }
+                }
+            });
+            ui.add_space(SPACE_2);
+        }
+    }
+
+    let mut selection_mutated = false;
+
     // 独立限高纵向滚动区（min-width/min-height=0，绝不横向撑爆，绝不遮盖下方按钮）
     subtle_well_frame(p)
         .inner_margin(Margin::symmetric(SPACE_2, SPACE_2))
@@ -838,49 +1001,115 @@ fn render_scrollable_target_groups(
                     ui.set_min_width(0.0);
                     ui.set_max_width((inner_w - SPACE_3).max(100.0));
 
-                    // 先渲染用户自定义分组（头部横向展示「自定义分组」徽章+组名，展开内容全宽排列）
+                    // 先渲染用户自定义分组（F1：同样支持三态复选框，头部与展开列表分行全宽排版）
                     let custom_badge = translate(locale, "gui.check.groups.custom_badge", &[]);
                     let open_user_by_default = user_grouped.len() == 1 && !is_narrow;
                     for (group_name, items) in &user_grouped {
-                        let header = format!("{group_name} · {}", items.len());
-                        let state_id = ui.make_persistent_id(("check_user_group", group_name));
-                        egui::collapsing_header::CollapsingState::load_with_default_open(
-                            ui.ctx(),
-                            state_id,
-                            open_user_by_default || !query.is_empty(),
-                        )
-                        .show_header(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
-                                render_pill(ui, &custom_badge, p.accent, p.accent_soft, p.accent);
-                                ui.label(
-                                    RichText::new(&header)
-                                        .size(FONT_BODY)
-                                        .strong()
-                                        .color(p.accent),
-                                );
-                            });
-                        })
-                        .body(|ui| {
-                            for target in items {
-                                render_target_row(
-                                    ui,
-                                    target,
-                                    checked_targets,
-                                    active_scope_ids.contains(target.id()),
-                                    p,
-                                    is_narrow,
-                                    show_tech,
-                                    actions,
-                                );
-                            }
+                        let member_ids: BTreeSet<String> =
+                            items.iter().map(|t| t.id().to_string()).collect();
+                        let selected_count = member_ids
+                            .iter()
+                            .filter(|id| checked_targets.contains(*id))
+                            .count();
+                        let all_selected =
+                            !member_ids.is_empty() && selected_count == member_ids.len();
+                        let partially_selected = selected_count > 0 && !all_selected;
+                        let mut group_checked = all_selected;
+                        let expand_id =
+                            ui.make_persistent_id(("check_user_group_open", group_name));
+                        let mut is_open = ui.ctx().data(|d| {
+                            d.get_temp::<bool>(expand_id)
+                                .unwrap_or(open_user_by_default || !query.is_empty())
                         });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = SPACE_2;
+                            let cb = egui::Checkbox::new(&mut group_checked, "")
+                                .indeterminate(partially_selected);
+                            if ui.add(cb).clicked() {
+                                // F1 规范：空选或部分选中点击即全选，全选点击即清除该组。
+                                if all_selected {
+                                    for id in &member_ids {
+                                        checked_targets.remove(id);
+                                    }
+                                } else {
+                                    for id in &member_ids {
+                                        checked_targets.insert(id.clone());
+                                    }
+                                }
+                                selection_mutated = true;
+                            }
+                            render_pill(ui, &custom_badge, p.accent, p.accent_soft, p.accent);
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(format!("{group_name} · {}", items.len()))
+                                            .size(FONT_BODY)
+                                            .strong()
+                                            .color(p.accent),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                is_open = !is_open;
+                                ui.ctx().data_mut(|d| d.insert_temp(expand_id, is_open));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let toggle_lbl = if is_open {
+                                        translate(locale, "gui.check.groups.collapse", &[])
+                                    } else {
+                                        translate(locale, "gui.check.groups.expand", &[])
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(toggle_lbl)
+                                                    .size(FONT_META)
+                                                    .color(p.accent),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        is_open = !is_open;
+                                        ui.ctx().data_mut(|d| d.insert_temp(expand_id, is_open));
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{selected_count} / {}",
+                                            items.len()
+                                        ))
+                                        .monospace()
+                                        .size(FONT_META)
+                                        .color(p.text_muted),
+                                    );
+                                },
+                            );
+                        });
+                        if is_open {
+                            ui.indent(("check_user_group_body", group_name), |ui| {
+                                for target in items {
+                                    if render_target_row(
+                                        ui,
+                                        target,
+                                        checked_targets,
+                                        active_scope_ids.contains(target.id()),
+                                        p,
+                                        is_narrow,
+                                        show_tech,
+                                        actions,
+                                    ) {
+                                        selection_mutated = true;
+                                    }
+                                }
+                            });
+                        }
                     }
 
-                    // 再渲染内置分组
+                    // 再渲染内置分组（F1：组头三态复选与展开按钮分离、列表全宽独立缩进排版）
                     for grp in &builtin_groups {
-                        // beta2 UI：组头三态复选（全选/部分/未选），与展开箭头分离。
-                        // 只操作当前可见成员并按 ID 去重；搜索只过滤视图，不隐式改选集。
                         let member_ids: BTreeSet<String> =
                             grp.items.iter().map(|t| t.id().to_string()).collect();
                         let selected_count = member_ids
@@ -891,12 +1120,21 @@ fn render_scrollable_target_groups(
                             !member_ids.is_empty() && selected_count == member_ids.len();
                         let partially_selected = selected_count > 0 && !all_selected;
                         let mut group_checked = all_selected;
+                        let expand_id = ui.make_persistent_id((
+                            "check_builtin_group_open",
+                            &grp.id,
+                            selected_profile,
+                        ));
+                        let mut is_open = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(expand_id).unwrap_or(grp.default_open));
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = SPACE_2;
                             let cb = egui::Checkbox::new(&mut group_checked, "")
                                 .indeterminate(partially_selected);
                             if ui.add(cb).clicked() {
-                                if all_selected || partially_selected {
+                                // F1 规范：空选或部分选中点击即全选，全选点击即清除该组。
+                                if all_selected {
                                     for id in &member_ids {
                                         checked_targets.remove(id);
                                     }
@@ -905,19 +1143,65 @@ fn render_scrollable_target_groups(
                                         checked_targets.insert(id.clone());
                                     }
                                 }
+                                selection_mutated = true;
                             }
-                            let header = format!("{} · {}", grp.title, grp.items.len());
-                            egui::CollapsingHeader::new(
-                                RichText::new(header)
-                                    .size(FONT_BODY)
-                                    .strong()
-                                    .color(p.text_primary),
-                            )
-                            .id_salt(("check_builtin_group", &grp.id, selected_profile))
-                            .default_open(grp.default_open)
-                            .show(ui, |ui| {
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            grp.title,
+                                            grp.items.len()
+                                        ))
+                                        .size(FONT_BODY)
+                                        .strong()
+                                        .color(p.text_primary),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                is_open = !is_open;
+                                ui.ctx().data_mut(|d| d.insert_temp(expand_id, is_open));
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let toggle_lbl = if is_open {
+                                        translate(locale, "gui.check.groups.collapse", &[])
+                                    } else {
+                                        translate(locale, "gui.check.groups.expand", &[])
+                                    };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(toggle_lbl)
+                                                    .size(FONT_META)
+                                                    .color(p.accent),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        is_open = !is_open;
+                                        ui.ctx().data_mut(|d| d.insert_temp(expand_id, is_open));
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{selected_count} / {}",
+                                            grp.items.len()
+                                        ))
+                                        .monospace()
+                                        .size(FONT_META)
+                                        .color(p.text_muted),
+                                    );
+                                },
+                            );
+                        });
+                        if is_open {
+                            ui.indent(("check_builtin_group_body", &grp.id), |ui| {
                                 for target in &grp.items {
-                                    render_target_row(
+                                    if render_target_row(
                                         ui,
                                         target,
                                         checked_targets,
@@ -926,10 +1210,12 @@ fn render_scrollable_target_groups(
                                         is_narrow,
                                         show_tech,
                                         actions,
-                                    );
+                                    ) {
+                                        selection_mutated = true;
+                                    }
                                 }
                             });
-                        });
+                        }
                     }
 
                     if user_grouped.is_empty() && builtin_groups.is_empty() {
@@ -942,7 +1228,15 @@ fn render_scrollable_target_groups(
                 });
         });
 
-    // 若用户勾选了特定目标，显示就近「检测已选」操作条
+    if selection_mutated {
+        if checked_targets.is_empty() {
+            *scope_mode = ScopeMode::Preset;
+        } else {
+            *scope_mode = ScopeMode::Custom;
+        }
+    }
+
+    // 若用户勾选了特定目标，显示就近「预检/检测已选」与「清空自选」操作条（与主 CTA 绑定同一份快照）
     if !checked_targets.is_empty() {
         ui.add_space(SPACE_2);
         let cnt = checked_targets.len().to_string();
@@ -956,7 +1250,8 @@ fn render_scrollable_target_groups(
             )
             .clicked()
             {
-                actions.push(UiAction::RunCustomTargets(Vec::new()));
+                *scope_mode = ScopeMode::Custom;
+                actions.push(UiAction::OpenPreflight);
             }
             if btn_outlined(
                 ui,
@@ -967,6 +1262,7 @@ fn render_scrollable_target_groups(
             .clicked()
             {
                 checked_targets.clear();
+                *scope_mode = ScopeMode::Preset;
             }
         });
     }
@@ -982,11 +1278,13 @@ fn render_target_row(
     is_narrow: bool,
     show_tech: bool,
     actions: &mut Vec<UiAction>,
-) {
+) -> bool {
     let mut is_checked = checked_targets.contains(target.id());
+    let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = SPACE_2;
         if ui.checkbox(&mut is_checked, "").changed() {
+            changed = true;
             if is_checked {
                 checked_targets.insert(target.id().to_string());
             } else {
@@ -1026,6 +1324,7 @@ fn render_target_row(
             });
         }
     });
+    changed
 }
 
 fn localized_family_label(family: &str, locale: Locale) -> &'static str {

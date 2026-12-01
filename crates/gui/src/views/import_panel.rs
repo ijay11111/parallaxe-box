@@ -131,6 +131,8 @@ pub struct ImportViewState {
     /// 运行前一次性在线许可确认弹层是否打开（F3）。
     pub online_confirm_open: bool,
     pub online_run_confirmed_checkbox: bool,
+    /// beta2 A3：本次确认弹层锁定的目标 ID 快照（严格遵循当前分组筛选，绝不静默批准隐藏分组）。
+    pub pending_confirm_ids: Vec<String>,
 
     /// 最近一次导入或授权操作反馈（`Ok(成功信息)` / `Err(错误提示)`）。
     pub feedback: Option<Result<String, String>>,
@@ -196,6 +198,7 @@ impl Default for ImportViewState {
             user_state_dir_input: "user-custom-state".to_string(),
             online_confirm_open: false,
             online_run_confirmed_checkbox: false,
+            pending_confirm_ids: Vec::new(),
             feedback: None,
             replace_targets: BTreeSet::new(),
         }
@@ -2054,28 +2057,46 @@ fn render_gate_header_card(
                     .size(FONT_META)
                     .color(p.text_secondary),
                 );
-                let offline_label = translate(locale, "gui.import.gate.offline_preview", &[&t_str]);
-                if btn_tonal(ui, p, &offline_label, has_targets)
-                    .on_hover_text("使用内置合成响应样本离线演练您导入的目标与规则，网络请求数为 0")
+                let visible_user_targets: Vec<String> = registry
+                    .user_targets()
+                    .into_iter()
+                    .filter(|m| {
+                        view.inventory_group_filter
+                            .as_deref()
+                            .map_or(true, |g| m.user_group == g)
+                    })
+                    .map(|m| m.id.clone())
+                    .collect();
+                let vis_cnt_str = visible_user_targets.len().to_string();
+                let offline_label =
+                    translate(locale, "gui.import.gate.offline_preview", &[&vis_cnt_str]);
+                if btn_tonal(ui, p, &offline_label, !visible_user_targets.is_empty())
+                    .on_hover_text(
+                        "使用内置合成响应样本离线演练当前范围的目标与规则，网络请求数为 0",
+                    )
                     .clicked()
                 {
-                    let ids: Vec<String> = registry
-                        .user_targets()
-                        .into_iter()
-                        .map(|m| m.id.clone())
-                        .collect();
-                    actions.push(UiAction::RunUserImportOfflinePreview(ids));
+                    actions.push(UiAction::RunUserImportOfflinePreview(
+                        visible_user_targets.clone(),
+                    ));
                 }
 
-                if btn_outlined(
-                    ui,
-                    p,
-                    &translate(locale, "gui.import.gate.request_online", &[]),
-                    has_targets,
-                )
-                .on_hover_text("弹出运行前二次确认，仅对单次运行注入一次性可撤销许可")
-                .clicked()
+                let online_btn_label = if let Some(grp) = &view.inventory_group_filter {
+                    format!(
+                        "{}（{} · {} 项）",
+                        translate(locale, "gui.import.gate.request_online", &[]),
+                        grp,
+                        visible_user_targets.len()
+                    )
+                } else {
+                    translate(locale, "gui.import.gate.request_online", &[])
+                };
+                if btn_outlined(ui, p, &online_btn_label, !visible_user_targets.is_empty())
+                    .on_hover_text("弹出运行前二次确认，仅对当前可见范围注入一次性可撤销许可")
+                    .clicked()
                 {
+                    // beta2 A3：打开确认弹层时立即锁定本次可见选集快照，不从全量 user_targets 暗自扩大范围。
+                    view.pending_confirm_ids = visible_user_targets;
                     view.online_confirm_open = true;
                     view.online_run_confirmed_checkbox = false;
                 }
@@ -2129,16 +2150,38 @@ fn render_online_session_confirm_modal(
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         view.online_confirm_open = false;
         view.online_run_confirmed_checkbox = false;
+        view.pending_confirm_ids.clear();
         return;
     }
 
     render_modal_scrim(ctx, "f3_online_confirm_scrim", p);
 
-    let ids: Vec<String> = registry
-        .user_targets()
-        .into_iter()
-        .map(|m| m.id.clone())
+    // beta2 A3：严格按打开弹层时锁定的选集快照（pending_confirm_ids）匹配当前目录，
+    // 绝不重新从全量 user_targets 偷偷拉入被分组筛选隐藏的其他目标。
+    let all_user_targets = registry.user_targets();
+    let requested_set: BTreeSet<&str> = view
+        .pending_confirm_ids
+        .iter()
+        .map(String::as_str)
         .collect();
+    let matched_targets: Vec<_> = if requested_set.is_empty() {
+        all_user_targets
+            .into_iter()
+            .filter(|m| {
+                view.inventory_group_filter
+                    .as_deref()
+                    .map_or(true, |g| m.user_group == g)
+            })
+            .collect()
+    } else {
+        all_user_targets
+            .into_iter()
+            .filter(|m| requested_set.contains(m.id.as_str()))
+            .collect()
+    };
+    let catalog_drifted =
+        !requested_set.is_empty() && matched_targets.len() != view.pending_confirm_ids.len();
+    let ids: Vec<String> = matched_targets.iter().map(|m| m.id.clone()).collect();
     let prompt = registry
         .build_session_confirmation_prompt(&ids)
         .unwrap_or_else(|e| e.to_string());
@@ -2235,15 +2278,26 @@ fn render_online_session_confirm_modal(
                                     .wrap(),
                                 );
                                 ui.add_space(SPACE_1);
-                                for target in registry.user_targets() {
+                                for target in &matched_targets {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(format!(
-                                                "· [{}] {}",
-                                                target.user_group, target.url
+                                                "· [{}] {}  ({})",
+                                                target.user_group, target.url, target.surface
                                             ))
                                             .size(FONT_META)
                                             .color(p.text_primary),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if catalog_drifted {
+                                    ui.add_space(SPACE_1);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("注意：部分目标在打开确认页后已变更或移除，当前仅保留仍存在于目录中的条目。")
+                                                .size(FONT_META)
+                                                .color(p.danger_fg),
                                         )
                                         .wrap(),
                                     );
@@ -2294,27 +2348,12 @@ fn render_online_session_confirm_modal(
                                 )
                                 .clicked()
                                 {
-                                    match registry.authorize_session_once(
-                                        &ids,
-                                        view.online_run_confirmed_checkbox,
-                                    ) {
-                                        Ok(grant) => {
-                                            close_after_grant = true;
-                                            view.feedback = Some(Ok(if show_tech {
-                                                format!(
-                                                    "已注入一次性会话许可 ({}) 并启动单次检查。",
-                                                    grant.grant_id
-                                                )
-                                            } else {
-                                                "已完成一次性授权并启动单次在线检测。".to_string()
-                                            }));
-                                            actions.push(UiAction::SyncRegistry);
-                                            actions.push(UiAction::RunCustomTargets(ids.clone()));
-                                        }
-                                        Err(err) => {
-                                            view.feedback = Some(Err(err.to_string()));
-                                        }
-                                    }
+                                    // beta2 A3/A4：由应用层原子判忙、绑定 run_id 许可并提交，
+                                    // 忙碌或失败时绝不提前落库悬空许可。
+                                    close_after_grant = true;
+                                    actions.push(UiAction::ConfirmUserImportOnlineRun {
+                                        target_ids: ids.clone(),
+                                    });
                                 }
                                 if btn_outlined(ui, p, "取消（保持默认零发包）", true).clicked() {
                                     close_without_grant = true;
@@ -2327,6 +2366,7 @@ fn render_online_session_confirm_modal(
     if !window_open || close_without_grant || close_after_grant {
         view.online_confirm_open = false;
         view.online_run_confirmed_checkbox = false;
+        view.pending_confirm_ids.clear();
     }
 }
 

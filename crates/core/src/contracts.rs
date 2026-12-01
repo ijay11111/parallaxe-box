@@ -737,6 +737,7 @@ pub mod reason {
     pub const PROXY_REMOTE_UNVERIFIED: &str = "PROXY_REMOTE_UNVERIFIED";
     pub const INTERFACE_UNVERIFIED: &str = "INTERFACE_UNVERIFIED";
     pub const FIXTURE_ONLY: &str = "FIXTURE_ONLY";
+    pub const AGENT_OFFLINE_ONLY: &str = "AGENT_OFFLINE_ONLY";
     pub const STALE_DIR_UNWRITABLE: &str = "STALE_DIR_UNWRITABLE";
     pub const SCOPE_WASM_OFFLINE: &str = "SCOPE_WASM_OFFLINE";
     pub const REGION_RESTRICTED: &str = "REGION_RESTRICTED";

@@ -1,0 +1,116 @@
+//! beta2 优化1 GUI 状态机与逻辑回归测试：
+//! 覆盖 F1 统一选集、D1 扩展名联动、服务状态 4 桶筛选、以及 C2 CommandBus 按 run 取消隔离。
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use parallaxe_core::contracts::State;
+use parallaxe_core::runtime::{run_check, CheckOptions};
+use parallaxe_core::targets::Registry;
+use parallaxe_gui::commands::{CommandBus, ExportFormat, GuiCommand, WorkerMessage};
+use parallaxe_gui::state::{AppState, ServiceFilterBucket};
+use parallaxe_gui::views::check_panel::{active_scope_run_action, ScopeMode};
+use parallaxe_gui::views::timeline_view::sync_export_path_extension;
+use parallaxe_gui::views::UiAction;
+
+#[test]
+fn f1_active_scope_action_matches_custom_vs_preset() {
+    let mut checked = BTreeSet::new();
+    checked.insert("google.books".to_string());
+    checked.insert("google.gemini".to_string());
+
+    // Custom 模式提交精确手选目标
+    match active_scope_run_action(ScopeMode::Custom, "simple", &checked) {
+        UiAction::RunCustomTargets(ids) => {
+            assert_eq!(ids.len(), 2);
+            assert!(ids.contains(&"google.books".to_string()));
+            assert!(ids.contains(&"google.gemini".to_string()));
+        }
+        other => panic!("expected RunCustomTargets, got {other:?}"),
+    }
+
+    // 切回 Preset 模式时保留草稿但提交预设
+    match active_scope_run_action(ScopeMode::Preset, "simple", &checked) {
+        UiAction::RunProfile(p) => assert_eq!(p, "simple"),
+        other => panic!("expected RunProfile, got {other:?}"),
+    }
+    assert_eq!(checked.len(), 2);
+}
+
+#[test]
+fn d1_export_path_extension_preserves_dir_and_stem() {
+    let mut p = r"reports\run-01.md".to_string();
+    sync_export_path_extension(&mut p, ExportFormat::Csv);
+    assert!(p.ends_with("run-01.csv"), "got {p}");
+    sync_export_path_extension(&mut p, ExportFormat::Jsonl);
+    assert!(p.ends_with("run-01.jsonl"), "got {p}");
+
+    let mut empty = String::new();
+    sync_export_path_extension(&mut empty, ExportFormat::Html);
+    assert_eq!(empty, "parallaxe-report.html");
+}
+
+#[tokio::test]
+async fn service_status_buckets_filter_without_mutating_totals() {
+    let registry = Registry::embedded().expect("registry");
+    let opts = CheckOptions {
+        fixture: Some("books-missing".to_string()),
+        run_id: Some("run-bucket-test".to_string()),
+        ..Default::default()
+    };
+    let out = run_check(&registry, &opts, None, false, None)
+        .await
+        .expect("fixture run");
+    let mut state = AppState::from_events(&out.events);
+    let run = state.active_run().expect("active run");
+    let total = run.ordered_results().len();
+    assert!(total >= 1);
+
+    let ok_n = run
+        .ordered_results()
+        .into_iter()
+        .filter(|r| r.state == State::Ok)
+        .count();
+    let attn_n = total - ok_n;
+
+    state.filter_bucket = ServiceFilterBucket::Ok;
+    assert_eq!(
+        state.filtered_results(state.active_run().unwrap()).len(),
+        ok_n
+    );
+    state.filter_bucket = ServiceFilterBucket::Attention;
+    assert_eq!(
+        state.filtered_results(state.active_run().unwrap()).len(),
+        attn_n
+    );
+    state.filter_bucket = ServiceFilterBucket::All;
+    assert_eq!(
+        state.filtered_results(state.active_run().unwrap()).len(),
+        total
+    );
+}
+
+#[test]
+fn c2_cancel_unknown_run_id_reports_mismatch() {
+    let registry = Registry::embedded().expect("registry");
+    let bus = CommandBus::spawn(registry, Arc::new(|| {}));
+    assert!(bus.send(GuiCommand::CancelRun {
+        run_id: "nonexistent-run-999".to_string(),
+    }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut ack_status = None;
+    while std::time::Instant::now() < deadline {
+        for msg in bus.drain() {
+            if let WorkerMessage::CancelAck { run_id, status } = msg {
+                if run_id == "nonexistent-run-999" {
+                    ack_status = Some(status);
+                }
+            }
+        }
+        if ack_status.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(ack_status, Some("CANCEL_RUN_ID_MISMATCH"));
+}

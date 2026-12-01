@@ -137,11 +137,7 @@ pub fn render_confirm_modal(
         .anchor(Align2::CENTER_CENTER, [0.0, offset_y])
         .constrain(true)
         .show(ctx, |ui| {
-            ui.painter().rect_filled(
-                screen,
-                Rounding::ZERO,
-                egui::Color32::from_black_alpha(120),
-            );
+            ui.painter().rect_filled(screen, Rounding::ZERO, p.scrim);
             egui::Frame::window(&ctx.style())
                 .fill(p.card)
                 .stroke(Stroke::new(1.0_f32, p.border))
