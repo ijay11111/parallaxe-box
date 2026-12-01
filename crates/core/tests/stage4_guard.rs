@@ -36,6 +36,7 @@ fn result_for(registry: &Registry, id: &str, state: State) -> ResultRecord {
             observed_country: None,
             evidence_ids: Vec::new(),
             reason: None,
+            method: None,
         },
         risk_signal: RiskSignal {
             markers: Vec::new(),

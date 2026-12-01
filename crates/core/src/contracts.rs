@@ -342,6 +342,10 @@ pub struct ServiceObserved {
     pub observed_country: Option<String>,
     pub evidence_ids: Vec<String>,
     pub reason: Option<String>,
+    /// beta2：本服务采用的「返回地区检查方法」标识（如 `EDITION` / `HTTP` / `JSON`）。
+    /// 仅作展示与扩展元数据，不参与判定；旧报告缺失时按 `None` 兼容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
 }
 
 /// 四层结果中的 risk_signal。

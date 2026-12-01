@@ -406,6 +406,7 @@ fn synthetic_result(target: &str, state: State) -> ResultRecord {
             observed_country: None,
             evidence_ids: Vec::new(),
             reason: None,
+            method: None,
         },
         risk_signal: RiskSignal {
             markers: Vec::new(),

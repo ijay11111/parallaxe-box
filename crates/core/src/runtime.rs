@@ -504,6 +504,7 @@ fn empty_result(
             observed_country: None,
             evidence_ids: Vec::new(),
             reason: Some(reason::NO_REGION_SIGNAL.to_string()),
+            method: None,
         },
         risk_signal: RiskSignal {
             markers: Vec::new(),

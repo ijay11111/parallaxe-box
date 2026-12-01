@@ -46,6 +46,7 @@ fn sample_report() -> Report {
             observed_country: None,
             evidence_ids: Vec::new(),
             reason: Some("NO_REGION_SIGNAL".to_string()),
+            method: None,
         },
         risk_signal: parallaxe_core::RiskSignal {
             markers: Vec::new(),

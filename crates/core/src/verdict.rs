@@ -294,6 +294,8 @@ pub fn decide(input: VerdictInput<'_>) -> ResultRecord {
 
     let expectation =
         expectation.map(|spec| build_expectation(spec, state, &observed_country, outcome));
+    // beta2：先归纳检查方法族，再 move evidence 进结果（避免借用已移动值）。
+    let observed_method = observed_method(&evidence);
 
     ResultRecord {
         destination: outcome.destination.clone(),
@@ -340,6 +342,8 @@ pub fn decide(input: VerdictInput<'_>) -> ResultRecord {
             } else {
                 None
             },
+            // beta2：本服务实际采用的返回地区检查方法族（仅元数据，不参与判定）。
+            method: observed_method,
         },
         risk_signal: RiskSignal {
             markers,
@@ -356,6 +360,26 @@ pub fn decide(input: VerdictInput<'_>) -> ResultRecord {
             crate::forensics::policy_product(&target.raw.url).unwrap_or(target.id()),
         ),
     }
+}
+
+/// 从本轮实际证据归纳「服务返回地区检查方法」族（仅用于展示与后续扩展）。
+/// 新增一种检查方法时，只需在这里加一条映射 + 在 signals.rs 的 extract.kind 加分派，
+/// 不必改判定核心或 GUI。
+fn observed_method(evidence: &[crate::contracts::Evidence]) -> Option<String> {
+    let has = |needle: &str| evidence.iter().any(|e| e.claim.contains(needle));
+    if has("edition.") {
+        return Some("EDITION".to_string());
+    }
+    if evidence.iter().any(|e| e.rule_id.contains("egress")) {
+        return Some("EGRESS".to_string());
+    }
+    if evidence.iter().any(|e| e.rule_id.contains("policy")) {
+        return Some("POLICY".to_string());
+    }
+    if has("http_status") {
+        return Some("HTTP".to_string());
+    }
+    None
 }
 
 fn observed_family_name(family: ObservedFamily) -> &'static str {

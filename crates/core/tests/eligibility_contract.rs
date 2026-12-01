@@ -118,6 +118,7 @@ fn empty_notes_are_omitted_for_backward_compatibility() {
             observed_country: None,
             evidence_ids: Vec::new(),
             reason: None,
+            method: None,
         },
         risk_signal: parallaxe_core::RiskSignal {
             markers: Vec::new(),

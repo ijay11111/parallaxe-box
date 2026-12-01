@@ -220,6 +220,7 @@ fn csv_is_formula_safe_and_html_is_offline() {
             observed_country: None,
             evidence_ids: Vec::new(),
             reason: None,
+            method: None,
         },
         risk_signal: parallaxe_core::RiskSignal {
             markers: Vec::new(),

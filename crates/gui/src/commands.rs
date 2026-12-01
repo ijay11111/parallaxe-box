@@ -861,6 +861,7 @@ pub async fn build_offline_scenario_events(
                     observed_country: None,
                     evidence_ids: Vec::new(),
                     reason: Some("POLICY_BLOCKED_FIXTURE".to_string()),
+                    method: None,
                 },
                 risk_signal: RiskSignal {
                     markers: vec!["EXPLICIT_BLOCK_FIXTURE".to_string()],
@@ -1169,6 +1170,7 @@ pub async fn build_offline_scenario_events(
                     observed_country: Some("CN".to_string()),
                     evidence_ids: Vec::new(),
                     reason: Some("REGION_RESTRICTED_FIXTURE".to_string()),
+                    method: None,
                 },
                 risk_signal: RiskSignal {
                     markers: Vec::new(),
