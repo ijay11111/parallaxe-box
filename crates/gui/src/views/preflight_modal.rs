@@ -32,6 +32,8 @@ pub struct PreflightModalState {
     pub manifest: RunManifest,
     pub requires_budget_confirm: bool,
     pub budget_confirmed_checkbox: bool,
+    /// 若本次预检来自结果页局部重测，记录来源 run_id 供启动后继承未重测结果。
+    pub reprobe_from: Option<String>,
 }
 
 fn plain_skip_reason(code: &str, locale: Locale) -> String {

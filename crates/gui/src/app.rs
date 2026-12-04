@@ -1197,22 +1197,35 @@ impl ParallaxeGuiApp {
                 .active_run()
                 .filter(|r| r.run_id == event.run_id && r.terminal.is_some())
             {
-                let markers: Vec<String> = r
-                    .ordered_results()
-                    .into_iter()
-                    .flat_map(|rec| rec.risk_signal.markers.iter().cloned())
-                    .collect();
+                let markers: Vec<String> = if let Some(rep) = r.report.as_ref() {
+                    rep.results
+                        .iter()
+                        .flat_map(|rec| rec.risk_signal.markers.iter().cloned())
+                        .collect()
+                } else {
+                    r.results_by_target
+                        .values()
+                        .flat_map(|rec| rec.risk_signal.markers.iter().cloned())
+                        .collect()
+                };
                 self.schedule_prefs
                     .on_run_qos_observed(&event.run_id, &markers);
+                let is_partial_reprobe = r.reprobe_from.is_some();
                 let page = if r.profile.as_deref() == Some("guard-preview") {
                     ActiveTab::Guard
+                } else if is_partial_reprobe {
+                    ActiveTab::Services
                 } else if self.density == DensityMode::Minimal {
                     ActiveTab::Overview
                 } else {
                     ActiveTab::Services
                 };
-                self.navigate(page);
-                self.state.clear_filters();
+                if is_partial_reprobe && self.active_tab == ActiveTab::Services {
+                    // 局部重测完成后留在服务结果页，保持用户的筛选/浏览上下文。
+                } else {
+                    self.navigate(page);
+                    self.state.clear_filters();
+                }
             }
         }
     }
@@ -1259,8 +1272,18 @@ impl ParallaxeGuiApp {
     fn start_with_preflight_gate(
         &mut self,
         scope_title: String,
+        options: CheckOptions,
+        force_modal: bool,
+    ) {
+        self.start_with_preflight_gate_with_parent(scope_title, options, force_modal, None);
+    }
+
+    fn start_with_preflight_gate_with_parent(
+        &mut self,
+        scope_title: String,
         mut options: CheckOptions,
         force_modal: bool,
+        reprobe_from: Option<String>,
     ) {
         if self.pending {
             if let Some(run_id) = options.run_id.as_deref() {
@@ -1298,13 +1321,19 @@ impl ParallaxeGuiApp {
                 manifest: pf.manifest,
                 requires_budget_confirm: pf.requires_confirmation,
                 budget_confirmed_checkbox: false,
+                reprobe_from,
             });
         } else {
+            if let (Some(new_run_id), Some(parent_id)) = (options.run_id.clone(), reprobe_from) {
+                self.state
+                    .register_reprobe_lineage(new_run_id, parent_id, options.targets.clone());
+            }
             self.start(GuiCommand::RunCheck { options });
         }
     }
 
-    /// beta2：单选重测与多选重测的统一入口（去重、目录裁剪、判忙、预检预算门禁、新 run_id 不覆盖历史）。
+    /// beta2：单选重测与多选重测的统一入口（去重、目录裁剪、判忙、预检预算门禁、新 run_id 不覆盖历史，
+    /// 并登记局部重测继承关系，使结果页保留来源轮次的其余目标不缩水）。
     fn start_reprobe_targets(&mut self, raw_targets: Vec<String>) {
         self.prune_stale_checked_targets();
         let mut seen = BTreeSet::new();
@@ -1323,6 +1352,11 @@ impl ParallaxeGuiApp {
             );
             return;
         }
+        let reprobe_from = self
+            .state
+            .active_run()
+            .filter(|r| !r.is_fixture)
+            .map(|r| r.run_id.clone());
         let locale = self.state.current_locale();
         let title = if targets.len() == 1 {
             let name = crate::views::service_matrix::service_name(&targets[0]);
@@ -1347,7 +1381,7 @@ impl ParallaxeGuiApp {
         };
         self.schedule_prefs.apply_to_options(&mut options);
         self.apply_network_settings(&mut options);
-        self.start_with_preflight_gate(title, options, false);
+        self.start_with_preflight_gate_with_parent(title, options, false, reprobe_from);
     }
 
     fn build_active_scope_options(&self) -> (String, CheckOptions) {
@@ -1633,11 +1667,25 @@ impl ParallaxeGuiApp {
                             time::OffsetDateTime::now_utc(),
                         );
                         if current.as_ref().map(|pf| &pf.manifest).ok() != Some(&modal.manifest) {
-                            self.start_with_preflight_gate(modal.scope_title, modal.options, true);
+                            self.start_with_preflight_gate_with_parent(
+                                modal.scope_title,
+                                modal.options,
+                                true,
+                                modal.reprobe_from,
+                            );
                             continue;
                         }
                         // Preserve implicit-default/full-profile admission semantics in the worker.
                         modal.options.confirm_budget |= modal.budget_confirmed_checkbox;
+                        if let (Some(new_run_id), Some(parent_id)) =
+                            (modal.options.run_id.clone(), modal.reprobe_from)
+                        {
+                            self.state.register_reprobe_lineage(
+                                new_run_id,
+                                parent_id,
+                                modal.options.targets.clone(),
+                            );
+                        }
                         self.start(GuiCommand::RunCheck {
                             options: modal.options,
                         });
@@ -2505,11 +2553,12 @@ impl ParallaxeGuiApp {
                 egui::Stroke::new(1.0_f32, p.border_subtle),
             );
         }
-        // beta2 UI：宽屏下右侧分栏展示详情（参考优化1 HTML 原型 `.split.with-detail`），
-        // 保留左侧服务卡片/表格的选中态、筛选与滚动位置；窄屏/紧凑屏仍使用全宽独立详情页。
+        // beta2 UI：宽屏/中等桌面（>= 900px，对齐优化1 HTML 原型 `@media(max-width:900px)`）右侧分栏展示详情，
+        // 保留左侧服务卡片/表格的选中态、筛选与滚动位置；窄屏/移动端使用全宽独立详情页。
         let split_detail_wide = self.explain_drawer_open
             && !self.catalog_drawer_open
-            && spec.tier == ViewportTier::Wide
+            && !spec.mobile_layout
+            && ctx.screen_rect().width() >= 900.0
             && matches!(
                 self.active_tab,
                 ActiveTab::Overview | ActiveTab::Services | ActiveTab::Coverage
@@ -2524,11 +2573,12 @@ impl ParallaxeGuiApp {
             Vec::new()
         };
         if split_detail_wide {
+            let panel_default_w = (ctx.screen_rect().width() * 0.28).clamp(290.0, 360.0);
             let right_panel = egui::SidePanel::right("explain_split_panel")
                 .resizable(true)
-                .default_width(360.0)
-                .min_width(300.0)
-                .max_width(480.0)
+                .default_width(panel_default_w)
+                .min_width(275.0)
+                .max_width(460.0)
                 .frame(egui::Frame::none().fill(p.sidebar).inner_margin(SPACE_4))
                 .show(ctx, |ui| {
                     explain_drawer::render(
@@ -2987,6 +3037,57 @@ impl ParallaxeGuiApp {
             ActiveTab::PluginPage => "gui.page.plugin_page",
         };
         let title_text = translate(locale, title_key, &[]);
+        // 原型 §2.1：服务结果页副标题严格读 RunView 元数据（第 N 轮 · 选集名 · 状态 · 真实请求 M）
+        let services_subtitle = if self.active_tab == ActiveTab::Services {
+            run.map(|r| {
+                let ord = self
+                    .state
+                    .run_ordinal(&r.run_id)
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "1".to_string());
+                let scope_name = if r.is_fixture {
+                    if locale == Locale::EnUs {
+                        "Offline sample".to_string()
+                    } else {
+                        "离线示例".to_string()
+                    }
+                } else if r.reprobe_from.is_some() {
+                    if locale == Locale::EnUs {
+                        format!("Partial re-probe ({})", r.reprobe_targets.len())
+                    } else {
+                        format!("局部重测（{} 项）", r.reprobe_targets.len())
+                    }
+                } else if let Some(prof) = r.profile.as_deref() {
+                    check_panel::profile_display_label(&self.registry, prof, locale)
+                } else if locale == Locale::EnUs {
+                    format!("Custom ({})", r.ordered_results().len())
+                } else {
+                    format!("自选目标（{} 项）", r.ordered_results().len())
+                };
+                let stage_text = if r.running {
+                    translate(locale, "gui.matrix.exec.running", &[])
+                } else {
+                    match r.termination() {
+                        Some(parallaxe_core::contracts::Termination::Cancelled) => {
+                            translate(locale, "gui.matrix.exec.cancelled", &[])
+                        }
+                        Some(parallaxe_core::contracts::Termination::GlobalTimeout) => {
+                            translate(locale, "gui.matrix.exec.timeout", &[])
+                        }
+                        _ if r.is_fixture => translate(locale, "gui.matrix.exec.fixture", &[]),
+                        _ => translate(locale, "gui.matrix.exec.done", &[]),
+                    }
+                };
+                let (live_req, _) = r.request_counts();
+                translate(
+                    locale,
+                    "gui.page.services_sub",
+                    &[&ord, &scope_name, &stage_text, &live_req.to_string()],
+                )
+            })
+        } else {
+            None
+        };
         if spec.tier == ViewportTier::Narrow {
             ui.add(
                 egui::Label::new(
@@ -2997,10 +3098,16 @@ impl ParallaxeGuiApp {
                 )
                 .wrap(),
             );
+            if let Some(sub) = &services_subtitle {
+                ui.add(
+                    egui::Label::new(RichText::new(sub).size(FONT_META).color(p.text_muted)).wrap(),
+                );
+            }
             if matches!(self.active_tab, ActiveTab::Overview | ActiveTab::Services) {
-                let show_header_cta = self.active_tab == ActiveTab::Services;
                 let has_export = run.is_some_and(|r| r.report.is_some());
-                let has_minimal_plan = self.density == DensityMode::Minimal;
+                let show_header_cta = self.active_tab == ActiveTab::Services && !has_export;
+                let has_minimal_plan =
+                    self.density == DensityMode::Minimal && self.active_tab == ActiveTab::Overview;
                 if show_header_cta || has_export || has_minimal_plan {
                     ui.add_space(SPACE_2);
                     ui.horizontal_wrapped(|ui| {
@@ -3074,51 +3181,72 @@ impl ParallaxeGuiApp {
             }
         } else {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(&title_text)
-                        .size(FONT_DISPLAY)
-                        .strong()
-                        .color(p.text_primary),
-                );
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(&title_text)
+                            .size(FONT_DISPLAY)
+                            .strong()
+                            .color(p.text_primary),
+                    );
+                    if let Some(sub) = &services_subtitle {
+                        ui.label(RichText::new(sub).size(FONT_META).color(p.text_muted));
+                    }
+                });
                 if matches!(self.active_tab, ActiveTab::Overview | ActiveTab::Services) {
+                    let has_export = run.is_some_and(|r| r.report.is_some());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = SPACE_2;
                         if self.active_tab == ActiveTab::Services {
-                            let cta_label = if self.pending {
-                                translate(locale, "gui.action.checking", &[])
+                            if has_export {
+                                if btn_outlined(
+                                    ui,
+                                    p,
+                                    &translate(locale, "gui.export.quick_link", &[]),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::SwitchTab(ActiveTab::Timeline));
+                                    actions.push(UiAction::ExportPreview(ExportFormat::Markdown));
+                                }
                             } else {
-                                translate(locale, "gui.action.start_check", &[])
-                            };
-                            if btn_filled(ui, p, &cta_label, !self.pending).clicked() {
-                                actions.push(check_panel::active_scope_run_action(
-                                    self.scope_mode,
-                                    &self.selected_profile,
-                                    &self.checked_targets,
-                                ));
+                                let cta_label = if self.pending {
+                                    translate(locale, "gui.action.checking", &[])
+                                } else {
+                                    translate(locale, "gui.action.start_check", &[])
+                                };
+                                if btn_filled(ui, p, &cta_label, !self.pending).clicked() {
+                                    actions.push(check_panel::active_scope_run_action(
+                                        self.scope_mode,
+                                        &self.selected_profile,
+                                        &self.checked_targets,
+                                    ));
+                                }
                             }
-                        }
-                        if run.is_some_and(|r| r.report.is_some())
-                            && btn_outlined(
-                                ui,
-                                p,
-                                &translate(locale, "gui.export.quick_link", &[]),
-                                true,
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::SwitchTab(ActiveTab::Timeline));
-                            actions.push(UiAction::ExportPreview(ExportFormat::Markdown));
-                        }
-                        if self.density == DensityMode::Minimal
-                            && btn_tonal(
-                                ui,
-                                p,
-                                &translate(locale, "gui.action.view_plan", &[]),
-                                true,
-                            )
-                            .clicked()
-                        {
-                            actions.push(UiAction::SwitchTab(ActiveTab::Guard));
+                        } else {
+                            if has_export
+                                && btn_outlined(
+                                    ui,
+                                    p,
+                                    &translate(locale, "gui.export.quick_link", &[]),
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::SwitchTab(ActiveTab::Timeline));
+                                actions.push(UiAction::ExportPreview(ExportFormat::Markdown));
+                            }
+                            if self.density == DensityMode::Minimal
+                                && btn_tonal(
+                                    ui,
+                                    p,
+                                    &translate(locale, "gui.action.view_plan", &[]),
+                                    true,
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::SwitchTab(ActiveTab::Guard));
+                            }
                         }
                     });
                 } else if self.active_tab == ActiveTab::Guard && self.draft.is_none() {
@@ -5718,5 +5846,138 @@ mod rework_tests {
             "switching runs should clear reprobe_selection"
         );
         assert_eq!(app.state.run_order.len(), run_count_before);
+    }
+
+    #[test]
+    fn services_prototype_four_col_table_split_detail_and_mobile_layout() {
+        let registry = Registry::embedded().expect("embedded");
+        let ctx = egui::Context::default();
+        let mut app = ParallaxeGuiApp::new(registry, ctx.clone());
+
+        app.dispatch_actions(
+            &ctx,
+            vec![UiAction::RunScenario(
+                crate::commands::OfflineScenario::BlockedAndConflictMix,
+            )],
+        );
+        for _ in 0..80 {
+            app.drain_worker();
+            if !app.pending {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let active_id = app.state.active_run_id.clone().expect("active scenario");
+        // 给首条记录补充 method 元数据以验证详情面板只读展示检查方法
+        let first_tid = {
+            let rv = app.state.runs.get_mut(&active_id).unwrap();
+            let rep = rv.report.as_mut().unwrap();
+            rep.results[0].service_observed.method = Some("EDITION".to_string());
+            rep.results[0].target.clone()
+        };
+
+        app.navigate(ActiveTab::Services);
+        app.state.service_view_mode = crate::state::ServiceViewMode::Table;
+        let desktop_table = frame(&mut app, &ctx, 1280., vec![]);
+        assert!(
+            desktop_table.iter().any(|(t, _)| t == "服务结果"),
+            "services page should render prototype title"
+        );
+        assert!(
+            desktop_table.iter().any(|(t, _)| t == "服务名称"),
+            "4-col table should render service column"
+        );
+        assert!(
+            desktop_table.iter().any(|(t, _)| t == "可达性与判定"),
+            "4-col table should render verdict column"
+        );
+        assert!(
+            desktop_table.iter().any(|(t, _)| t == "服务返回地区"),
+            "4-col table should render region column"
+        );
+        assert!(
+            desktop_table.iter().any(|(t, _)| t == "检测执行"),
+            "4-col table should render execution column"
+        );
+        assert!(
+            !desktop_table.iter().any(|(t, _)| t == "操作"),
+            "4-col table must not render legacy ops column"
+        );
+
+        // 选中目标 -> 宽屏（1280px）与中宽屏（960px >= 900px）并排显示右侧详情分栏，不藏左侧列表
+        app.dispatch_actions(&ctx, vec![UiAction::SelectTarget(first_tid.clone())]);
+        assert!(app.explain_drawer_open);
+        for width in [1280., 960.] {
+            let split_texts = frame(&mut app, &ctx, width, vec![]);
+            assert!(
+                split_texts.iter().any(|(t, _)| t == "地区证据"),
+                "split detail at {width}px should render region evidence section"
+            );
+            assert!(
+                split_texts.iter().any(|(t, _)| t == "传输与探测入口"),
+                "split detail at {width}px should render transport section"
+            );
+            assert!(
+                split_texts.iter().any(|(t, _)| t == "检查方法"),
+                "split detail at {width}px should render read-only method label"
+            );
+            assert!(
+                split_texts.iter().any(|(t, _)| t == "上一项")
+                    && split_texts.iter().any(|(t, _)| t == "下一项"),
+                "split detail at {width}px should render prev/next navigation"
+            );
+            assert!(
+                split_texts.iter().any(|(t, _)| t == "服务结果"),
+                "left list header should remain visible alongside split detail at {width}px"
+            );
+        }
+
+        // 移动端窄屏（390px）：详情全宽展示并带「← 返回结果」按钮，Esc 返回列表后显示两列 data-label 卡
+        let mobile_detail = frame(&mut app, &ctx, 390., vec![]);
+        assert!(
+            mobile_detail.iter().any(|(t, _)| t == "← 返回结果"),
+            "narrow detail should render mobile back button"
+        );
+        let _ = frame(
+            &mut app,
+            &ctx,
+            390.,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(
+            !app.explain_drawer_open,
+            "Escape should close detail pane cleanly"
+        );
+        let mobile_out = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(390., 1400.),
+                )),
+                ..Default::default()
+            },
+            |c| app.render_ui(c),
+        );
+        let mobile_texts: Vec<String> = mobile_out
+            .shapes
+            .into_iter()
+            .filter_map(|e| match e.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        for lbl in ["服务名称", "可达性与判定", "服务返回地区", "检测执行"] {
+            assert!(
+                mobile_texts.iter().any(|t| t == lbl),
+                "mobile table mode should render data-label {lbl}"
+            );
+        }
     }
 }

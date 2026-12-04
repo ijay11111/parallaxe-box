@@ -113,6 +113,14 @@ pub struct RunView {
     /// 目录/提交序的结果表（按 target ID 索引，保持顺序）。
     pub result_order: Vec<String>,
     pub results_by_target: HashMap<String, ResultRecord>,
+    /// beta2 部分重测可追溯继承：若本轮是由上一轮局部重测派生，记录来源 run_id 与本次重测目标集合。
+    /// 未被重测的其余目标原样继承来源轮次的 ResultRecord（保留原 observed_at 与来源 run_id，不伪造）。
+    pub reprobe_from: Option<String>,
+    pub reprobe_targets: BTreeSet<String>,
+    pub inherited_order: Vec<String>,
+    pub inherited_results: HashMap<String, ResultRecord>,
+    pub inherited_result_sources: HashMap<String, String>,
+    pub inherited_skipped: Vec<SkippedEntry>,
     pub coverage: Option<Coverage>,
     pub plans: Vec<GuardPlan>,
     pub guard_audit: Option<parallaxe_core::guard::GuardAudit>,
@@ -153,6 +161,12 @@ impl RunView {
             live_evidence: BTreeMap::new(),
             result_order: Vec::new(),
             results_by_target: HashMap::new(),
+            reprobe_from: None,
+            reprobe_targets: BTreeSet::new(),
+            inherited_order: Vec::new(),
+            inherited_results: HashMap::new(),
+            inherited_result_sources: HashMap::new(),
+            inherited_skipped: Vec::new(),
             coverage: None,
             plans: Vec::new(),
             guard_audit: None,
@@ -169,23 +183,94 @@ impl RunView {
         }
     }
 
-    /// 终态以 `report.results`（目录顺序）为准，进行中按已收到的 `result_order` 返回。
-    pub fn ordered_results(&self) -> Vec<&ResultRecord> {
-        if let Some(report) = &self.report {
-            return report.results.iter().collect();
-        }
-        self.result_order
-            .iter()
-            .filter_map(|id| self.results_by_target.get(id))
-            .collect()
-    }
-
-    /// 查找指定目标的结果。
-    pub fn result_for(&self, target_id: &str) -> Option<&ResultRecord> {
+    /// 查找本轮新产出的结果（不含从上一轮继承的结果）。
+    pub fn fresh_result_for(&self, target_id: &str) -> Option<&ResultRecord> {
         if let Some(report) = &self.report {
             return report.results.iter().find(|r| r.target == target_id);
         }
         self.results_by_target.get(target_id)
+    }
+
+    /// 终态以 `report.results`（目录顺序）为准，进行中按已收到的 `result_order` 返回；
+    /// 若本轮为局部重测（`reprobe_from.is_some()`），则按来源轮次顺序合并展示：
+    /// 被重测项优先展示本轮新结果，未重测项原样保留继承结果（不缩水、不覆盖历史 run）。
+    pub fn ordered_results(&self) -> Vec<&ResultRecord> {
+        if self.reprobe_from.is_none() {
+            if let Some(report) = &self.report {
+                return report.results.iter().collect();
+            }
+            return self
+                .result_order
+                .iter()
+                .filter_map(|id| self.results_by_target.get(id))
+                .collect();
+        }
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for id in &self.inherited_order {
+            if let Some(rec) = self.result_for(id) {
+                if seen.insert(rec.target.as_str()) {
+                    out.push(rec);
+                }
+            }
+        }
+        if let Some(report) = &self.report {
+            for rec in &report.results {
+                if seen.insert(rec.target.as_str()) {
+                    out.push(rec);
+                }
+            }
+        } else {
+            for id in &self.result_order {
+                if let Some(rec) = self.results_by_target.get(id) {
+                    if seen.insert(rec.target.as_str()) {
+                        out.push(rec);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 查找指定目标的结果（局部重测时优先本轮新值，其余回退到继承自来源轮次的原值）。
+    pub fn result_for(&self, target_id: &str) -> Option<&ResultRecord> {
+        self.fresh_result_for(target_id)
+            .or_else(|| self.inherited_results.get(target_id))
+    }
+
+    /// 该目标当前展示的结果是否来自上一轮继承（本轮未产生新结果）。
+    pub fn is_inherited_result(&self, target_id: &str) -> bool {
+        self.fresh_result_for(target_id).is_none() && self.inherited_results.contains_key(target_id)
+    }
+
+    /// 该目标当前展示结果的真实来源 `run_id`（继承结果保留原 run_id，不伪造为本轮）。
+    pub fn source_run_id_for(&self, target_id: &str) -> &str {
+        if self.fresh_result_for(target_id).is_some() {
+            return &self.run_id;
+        }
+        self.inherited_result_sources
+            .get(target_id)
+            .map(String::as_str)
+            .unwrap_or(&self.run_id)
+    }
+
+    /// 合并后的有效跳过列表（本轮跳过 + 继承自来源轮次且尚未产出新结果的跳过项）。
+    pub fn effective_skipped(&self) -> Vec<&SkippedEntry> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for s in &self.skipped {
+            if self.fresh_result_for(&s.target).is_none() && seen.insert(s.target.as_str()) {
+                out.push(s);
+            }
+        }
+        if self.reprobe_from.is_some() {
+            for s in &self.inherited_skipped {
+                if self.result_for(&s.target).is_none() && seen.insert(s.target.as_str()) {
+                    out.push(s);
+                }
+            }
+        }
+        out
     }
 
     /// 9 态全局计数（永远基于全量结果，不受筛选影响）。
@@ -213,12 +298,16 @@ impl RunView {
             .count()
     }
 
-    /// 全局已观察请求计数（优先读终态报告字段；运行中按已完结目标累加）。
+    /// 全局已观察请求计数（优先读终态报告字段；运行中仅按本轮新完结目标累加，不重复计入继承结果）。
     pub fn request_counts(&self) -> (u64, u64) {
         if let Some(report) = &self.report {
             return (report.network_request_count, report.simulated_request_count);
         }
-        let sum: u64 = self.ordered_results().iter().map(|r| r.request_count).sum();
+        let sum: u64 = self
+            .results_by_target
+            .values()
+            .map(|r| r.request_count)
+            .sum();
         if self.is_fixture {
             (0, sum)
         } else {
@@ -300,9 +389,32 @@ pub struct AppState {
     /// beta2 网络稳定性：用户在结果页/详情页主动勾选、待重测的目标 ID 集合。
     /// 重测由用户显式触发（不自动重试），每次生成新 run_id，不覆盖历史证据。
     pub reprobe_selection: BTreeSet<String>,
+    /// 待绑定继承关系的部分重测登记：`new_run_id -> (parent_run_id, reprobe_targets)`。
+    pub pending_reprobe_lineage: HashMap<String, (String, Vec<String>)>,
 }
 
 impl AppState {
+    /// 登记一次即将发起的局部重测继承关系；当该 `new_run_id` 收到 `RunStarted` 时，
+    /// 新 `RunView` 自动继承 `parent_run_id` 的完整顺序与结果（保留原来源与时间戳），
+    /// 并在本轮重测目标完成时用新结果平滑替换对应条目。
+    pub fn register_reprobe_lineage(
+        &mut self,
+        new_run_id: String,
+        parent_run_id: String,
+        reprobe_targets: Vec<String>,
+    ) {
+        self.pending_reprobe_lineage
+            .insert(new_run_id, (parent_run_id, reprobe_targets));
+    }
+
+    /// 返回指定 `run_id` 在本地运行历史中的 1-based 轮次号（供标题/详情/时间线可追溯展示）。
+    pub fn run_ordinal(&self, run_id: &str) -> Option<usize> {
+        self.run_order
+            .iter()
+            .position(|id| id == run_id)
+            .map(|idx| idx + 1)
+    }
+
     /// 切换一个目标的重测勾选状态。
     pub fn toggle_reprobe(&mut self, target_id: &str) {
         if !self.reprobe_selection.insert(target_id.to_string()) {
@@ -505,6 +617,61 @@ impl AppState {
             );
         }
 
+        // 若本轮是局部重测（已登记来源 run），在收到 RunStarted 前把来源轮次的完整选集快照提取出来。
+        let pending_lineage_snapshot = if event.event == EventName::RunStarted {
+            self.pending_reprobe_lineage
+                .remove(&run_id)
+                .and_then(|(parent_id, target_ids)| {
+                    if parent_id == run_id {
+                        return None;
+                    }
+                    let parent = self.runs.get(&parent_id)?;
+                    let parent_ordinal = self.run_ordinal(&parent_id);
+                    let reprobe_set: BTreeSet<String> = target_ids.iter().cloned().collect();
+                    let mut inherited_order: Vec<String> = Vec::new();
+                    let mut seen_order = BTreeSet::new();
+                    let mut inherited_results: HashMap<String, ResultRecord> = HashMap::new();
+                    let mut inherited_result_sources: HashMap<String, String> = HashMap::new();
+                    for rec in parent.ordered_results() {
+                        if seen_order.insert(rec.target.clone()) {
+                            inherited_order.push(rec.target.clone());
+                        }
+                        inherited_result_sources.insert(
+                            rec.target.clone(),
+                            parent.source_run_id_for(&rec.target).to_string(),
+                        );
+                        inherited_results.insert(rec.target.clone(), rec.clone());
+                    }
+                    let mut inherited_skipped: Vec<SkippedEntry> = Vec::new();
+                    for skip in parent.effective_skipped() {
+                        if seen_order.insert(skip.target.clone()) {
+                            inherited_order.push(skip.target.clone());
+                        }
+                        if !reprobe_set.contains(&skip.target)
+                            && !inherited_results.contains_key(&skip.target)
+                        {
+                            inherited_skipped.push(skip.clone());
+                        }
+                    }
+                    for tid in &target_ids {
+                        if seen_order.insert(tid.clone()) {
+                            inherited_order.push(tid.clone());
+                        }
+                    }
+                    Some((
+                        parent_id,
+                        parent_ordinal,
+                        reprobe_set,
+                        inherited_order,
+                        inherited_results,
+                        inherited_result_sources,
+                        inherited_skipped,
+                    ))
+                })
+        } else {
+            None
+        };
+
         let Some(run) = self.runs.get_mut(&run_id) else {
             return;
         };
@@ -570,19 +737,44 @@ impl AppState {
                             .collect()
                     })
                     .unwrap_or_default();
+                let mut lineage_note = String::new();
+                if let Some((
+                    parent_id,
+                    parent_ordinal,
+                    reprobe_set,
+                    inherited_order,
+                    inherited_results,
+                    inherited_result_sources,
+                    inherited_skipped,
+                )) = pending_lineage_snapshot
+                {
+                    let rep_cnt = reprobe_set.len();
+                    run.reprobe_from = Some(parent_id.clone());
+                    run.reprobe_targets = reprobe_set;
+                    run.inherited_order = inherited_order;
+                    run.inherited_results = inherited_results;
+                    run.inherited_result_sources = inherited_result_sources;
+                    run.inherited_skipped = inherited_skipped;
+                    lineage_note = if let Some(ord) = parent_ordinal {
+                        format!(" · 基于第 {ord} 轮部分重测（{rep_cnt} 项）")
+                    } else {
+                        format!(" · 基于 {parent_id} 部分重测（{rep_cnt} 项）")
+                    };
+                }
                 run.timeline.push(TimelineEntry {
                     seq: event.seq,
                     ts: event.ts.clone(),
                     event: event.event,
                     target: None,
                     summary: format!(
-                        "运行开始 · 模式={} · 选中 {} 项{}",
+                        "运行开始 · 模式={} · 选中 {} 项{}{}",
                         run.mode_label,
                         run.selected_ids.len(),
                         run.profile
                             .as_deref()
                             .map(|p| format!(" · profile={p}"))
-                            .unwrap_or_default()
+                            .unwrap_or_default(),
+                        lineage_note
                     ),
                 });
             }

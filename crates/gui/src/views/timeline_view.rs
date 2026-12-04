@@ -151,10 +151,27 @@ pub fn render(
                             Some(_) => translate(locale, "gui.timeline.status.attention", &[]),
                             None => translate(locale, "gui.timeline.status.running", &[]),
                         };
-                        if show_tech {
+                        let base = if show_tech {
                             format!("{run_id} [{status_tag}]")
                         } else {
                             translate(locale, "gui.timeline.run_status", &[&ordinal, &status_tag])
+                        };
+                        if let Some(parent_id) = r.reprobe_from.as_deref() {
+                            let parent_ord = state
+                                .run_ordinal(parent_id)
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| parent_id.to_string());
+                            let rep_n = r.reprobe_targets.len().to_string();
+                            format!(
+                                "{base} · {}",
+                                translate(
+                                    locale,
+                                    "gui.timeline.reprobe_from",
+                                    &[&parent_ord, &rep_n]
+                                )
+                            )
+                        } else {
+                            base
                         }
                     } else {
                         translate(locale, "gui.timeline.run", &[&ordinal])

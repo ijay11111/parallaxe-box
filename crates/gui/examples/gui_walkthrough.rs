@@ -143,7 +143,7 @@ fn main() -> eframe::Result {
     assert_eq!(args.len(), 5, "视图 PNG 宽 高");
     let mut steps = vec![
         "开始检测",
-        "等：服务检测结果",
+        "等：服务结果",
         "查看离线示例：Books 地区受限",
         "等：查看处置方案",
     ];
@@ -291,7 +291,7 @@ fn main() -> eframe::Result {
             let vh: f32 = args[4].parse().unwrap_or(900.0);
             if vw <= 820.0 && vh <= 860.0 {
                 steps = vec![
-                    "等：服务检测结果",
+                    "等：服务结果",
                     if vh <= 420.0 {
                         "滚：-600"
                     } else {
@@ -310,7 +310,7 @@ fn main() -> eframe::Result {
             let vw: f32 = args[3].parse().unwrap_or(1440.0);
             let vh: f32 = args[4].parse().unwrap_or(900.0);
             if vw <= 820.0 && vh <= 860.0 {
-                steps = vec!["等：服务检测结果", "滚：-420", "等：代理分层 · 出口不直比"];
+                steps = vec!["等：服务结果", "滚：-420", "等：代理分层 · 出口不直比"];
             } else {
                 steps = vec!["等：代理分层 · 出口不直比"];
             }
@@ -319,11 +319,7 @@ fn main() -> eframe::Result {
             let vw: f32 = args[3].parse().unwrap_or(1440.0);
             let vh: f32 = args[4].parse().unwrap_or(900.0);
             if vw <= 820.0 && vh <= 860.0 {
-                steps = vec![
-                    "等：服务检测结果",
-                    "滚：-460",
-                    "等：产品返回明确地区不可用信号",
-                ];
+                steps = vec!["等：服务结果", "滚：-460", "等：产品返回明确地区不可用信号"];
             } else {
                 steps = vec!["等：产品返回明确地区不可用信号"];
             }

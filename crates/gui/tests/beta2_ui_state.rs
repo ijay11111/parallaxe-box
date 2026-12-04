@@ -227,3 +227,199 @@ fn edition_only_result_shows_edition_instead_of_blank_region() {
     assert!(zh.contains("US"), "摘要应展示版次：{zh}");
     assert!(zh.contains("未观测"), "摘要须明确地区未观测：{zh}");
 }
+
+#[tokio::test]
+async fn partial_reprobe_merges_reprobed_subset_preserving_remaining_and_history() {
+    use parallaxe_core::contracts::{Event, EventName, Mode, Report, ResultRecord};
+
+    let template: ResultRecord =
+        serde_json::from_str(include_str!("fixtures/edition_only_record.json"))
+            .expect("template record");
+    let registry = Registry::embedded().expect("registry");
+    let base_report = run_check(
+        &registry,
+        &CheckOptions {
+            fixture: Some("books-missing".to_string()),
+            run_id: Some("template-run".to_string()),
+            ..Default::default()
+        },
+        None,
+        false,
+        None,
+    )
+    .await
+    .expect("template report")
+    .report;
+
+    let make_record =
+        |target: &str, state: State, country: Option<&str>, observed_at: &str| -> ResultRecord {
+            let mut r = template.clone();
+            r.target = target.to_string();
+            r.state = state;
+            r.service_observed.observed_country = country.map(str::to_string);
+            r.service_observed.method = Some("HTTP".to_string());
+            r.request_count = 1;
+            for e in &mut r.evidence {
+                e.observed_at = observed_at.to_string();
+            }
+            r
+        };
+
+    let make_report = |run_id: &str, results: Vec<ResultRecord>, net_reqs: u64| -> Report {
+        let mut rep = base_report.clone();
+        rep.run_id = run_id.to_string();
+        rep.mode = Mode::Online;
+        rep.network_request_count = net_reqs;
+        rep.simulated_request_count = 0;
+        rep.results = results;
+        rep
+    };
+
+    fn ev(run_id: &str, seq: u64, event: EventName, payload: serde_json::Value) -> Event {
+        Event {
+            schema: "parallaxe.event/v1".to_string(),
+            run_id: run_id.to_string(),
+            seq,
+            ts: "2026-12-04T10:00:00Z".to_string(),
+            event,
+            is_fixture: false,
+            payload,
+        }
+    }
+
+    let mut state = AppState::default();
+    let targets10: Vec<String> = (1..=10).map(|i| format!("google.svc{i}")).collect();
+    let run1_results: Vec<ResultRecord> = targets10
+        .iter()
+        .enumerate()
+        .map(|(idx, tid)| {
+            let st = if idx == 1 || idx == 4 {
+                State::Unknown
+            } else {
+                State::Ok
+            };
+            let cc = if st == State::Ok { Some("US") } else { None };
+            make_record(tid, st, cc, "2026-12-04T10:00:00Z")
+        })
+        .collect();
+
+    // 1) 首轮跑 10 项
+    state.apply(&ev(
+        "run-1",
+        1,
+        EventName::RunStarted,
+        serde_json::json!({ "mode": "ONLINE", "selected_ids": targets10 }),
+    ));
+    for (i, rec) in run1_results.iter().enumerate() {
+        state.apply(&ev(
+            "run-1",
+            (i + 2) as u64,
+            EventName::TargetFinished,
+            serde_json::json!({ "result": rec }),
+        ));
+    }
+    state.apply(&ev(
+        "run-1",
+        12,
+        EventName::RunFinished,
+        serde_json::json!({ "report": make_report("run-1", run1_results, 10) }),
+    ));
+    assert_eq!(state.active_run().unwrap().ordered_results().len(), 10);
+
+    // 2) 重测其中 2 项（svc2、svc5），登记局部重测继承关系
+    let reprobe2 = vec!["google.svc2".to_string(), "google.svc5".to_string()];
+    state.register_reprobe_lineage("run-2".to_string(), "run-1".to_string(), reprobe2.clone());
+    let fresh_svc2 = make_record("google.svc2", State::Ok, Some("JP"), "2026-12-04T10:05:00Z");
+    let fresh_svc5 = make_record("google.svc5", State::Ok, Some("JP"), "2026-12-04T10:05:00Z");
+    state.apply(&ev(
+        "run-2",
+        1,
+        EventName::RunStarted,
+        serde_json::json!({ "mode": "ONLINE", "selected_ids": reprobe2 }),
+    ));
+    state.apply(&ev(
+        "run-2",
+        2,
+        EventName::TargetFinished,
+        serde_json::json!({ "result": fresh_svc2 }),
+    ));
+    state.apply(&ev(
+        "run-2",
+        3,
+        EventName::TargetFinished,
+        serde_json::json!({ "result": fresh_svc5 }),
+    ));
+    state.apply(&ev(
+        "run-2",
+        4,
+        EventName::RunFinished,
+        serde_json::json!({ "report": make_report("run-2", vec![fresh_svc2, fresh_svc5], 2) }),
+    ));
+
+    // 验证：结果页仍为完整 10 项；2 项为新值，8 项为原值且来源标识保留 run-1
+    let r2 = state.active_run().expect("run-2 active");
+    assert_eq!(r2.run_id, "run-2");
+    assert_eq!(r2.reprobe_from.as_deref(), Some("run-1"));
+    assert_eq!(r2.ordered_results().len(), 10);
+    assert_eq!(r2.request_counts(), (2, 0));
+
+    for tid in ["google.svc2", "google.svc5"] {
+        let rec = r2.result_for(tid).expect("reprobed target present");
+        assert_eq!(rec.state, State::Ok);
+        assert_eq!(rec.service_observed.observed_country.as_deref(), Some("JP"));
+        assert_eq!(rec.evidence[0].observed_at, "2026-12-04T10:05:00Z");
+        assert!(!r2.is_inherited_result(tid));
+        assert_eq!(r2.source_run_id_for(tid), "run-2");
+    }
+    for idx in [1, 3, 4, 6, 7, 8, 9, 10] {
+        let tid = format!("google.svc{idx}");
+        let rec = r2.result_for(&tid).expect("untouched target preserved");
+        assert_eq!(rec.state, State::Ok);
+        assert_eq!(rec.service_observed.observed_country.as_deref(), Some("US"));
+        assert_eq!(rec.evidence[0].observed_at, "2026-12-04T10:00:00Z");
+        assert!(r2.is_inherited_result(&tid));
+        assert_eq!(r2.source_run_id_for(&tid), "run-1");
+    }
+
+    // 3) 链式二次重测（基于 run-2 再重测 svc7）：svc2/5 仍溯源 run-2，svc7 溯源 run-3，其余 7 项仍溯源 run-1
+    state.register_reprobe_lineage(
+        "run-3".to_string(),
+        "run-2".to_string(),
+        vec!["google.svc7".to_string()],
+    );
+    let fresh_svc7 = make_record(
+        "google.svc7",
+        State::Restricted,
+        Some("CN"),
+        "2026-12-04T10:09:00Z",
+    );
+    state.apply(&ev(
+        "run-3",
+        1,
+        EventName::RunStarted,
+        serde_json::json!({ "mode": "ONLINE", "selected_ids": ["google.svc7"] }),
+    ));
+    state.apply(&ev(
+        "run-3",
+        2,
+        EventName::TargetFinished,
+        serde_json::json!({ "result": fresh_svc7 }),
+    ));
+    state.apply(&ev(
+        "run-3",
+        3,
+        EventName::RunFinished,
+        serde_json::json!({ "report": make_report("run-3", vec![fresh_svc7], 1) }),
+    ));
+    let r3 = state.active_run().expect("run-3 active");
+    assert_eq!(r3.ordered_results().len(), 10);
+    assert_eq!(r3.source_run_id_for("google.svc7"), "run-3");
+    assert_eq!(r3.source_run_id_for("google.svc2"), "run-2");
+    assert_eq!(r3.source_run_id_for("google.svc1"), "run-1");
+
+    // 4) 历史 run-1 完整保留、零覆盖，随时可切回查看
+    let r1 = state.runs.get("run-1").expect("run-1 preserved");
+    assert_eq!(r1.ordered_results().len(), 10);
+    assert_eq!(r1.result_for("google.svc2").unwrap().state, State::Unknown);
+    assert_eq!(r1.result_for("google.svc5").unwrap().state, State::Unknown);
+}
