@@ -8,7 +8,7 @@
 
 [中文 README](README.md) · [CHANGELOG](CHANGELOG.md) · [Quick Start](QUICKSTART.md) · [FAQ](FAQ.md)
 
-> 🧪 **Current version: first public beta `v0.1.0-beta.1`**  
+> 🧪 **Current version: public beta `v0.1.0-beta.2`** (downloads and version info follow the [GitHub Release](https://github.com/ijay11111/parallaxe-box/releases/tag/v0.1.0-beta.2); build commit `60b166f`)  
 > Desktop (Windows GUI/CLI/Agent), Web (WASM), Android (dual-ABI APK), and Linux (musl headless CLI) ship at the same version.
 > **The beta does not include system-level blocking**: Guard only offers read-only impact-closure previews and manually exported rules with warnings; it never writes system configuration.
 > Untested items are listed in [CHANGELOG](CHANGELOG.md) and the [release checklist](docs/release-checklist.md). Do not rely on beta results in production.

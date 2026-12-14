@@ -8,7 +8,7 @@
 
 [English README](README.en.md) · [更新日志](CHANGELOG.md) · [快速开始](QUICKSTART.md) · [常见问题](FAQ.md)
 
-> 🧪 **当前版本：第一个公开测试版 `v0.1.0-beta.1`**  
+> 🧪 **当前版本：公开测试版 `v0.1.0-beta.2`**（下载与版本信息以 [GitHub Release](https://github.com/ijay11111/parallaxe-box/releases/tag/v0.1.0-beta.2) 为准；构建提交 `60b166f`）  
 > 桌面（Windows GUI/CLI/Agent）、Web（WASM）、Android（双 ABI APK）、Linux（musl 无头 CLI）同版提供。
 > **测试版不含系统级阻断**：Guard 只做只读影响闭包预览与带警示的手工规则导出，绝不自动写系统配置。
 > 未测项见 [CHANGELOG](CHANGELOG.md) 与 [发行前检查清单](docs/release-checklist.md)。请勿在生产环境依赖测试版结果。

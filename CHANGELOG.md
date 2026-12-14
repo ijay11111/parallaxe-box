@@ -3,9 +3,10 @@
 本文件记录 Parallaxe box 对外发布的版本变更。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
-> 版本口径（2026-11-24 发布裁决）：`Cargo.toml` 的 workspace 版本保持 `0.1.0`（二进制 `--version` 输出 `0.1.0`，
-> 报告 schema 仍为 `parallaxe.report/v1` 不变）；**对外发布标签与本文件使用 `v0.1.0-beta.1`**。
-> 这是第一个公开测试版，不代表稳定版承诺。
+> 版本口径（2026-11-24 发布裁决，2026-12-04 顺延至 beta.2）：`Cargo.toml` 的 workspace 版本保持 `0.1.0`（二进制 `--version` 输出 `0.1.0`，
+> 报告 schema 仍为 `parallaxe.report/v1` 不变）；**对外发布标签与本文件使用当前测试版标签**（当前为 `v0.1.0-beta.2`）。
+> 下载页、"关于"版本信息与 README 均指向同一个 Release 标签，并附构建提交以便复现。
+> 这是公开测试版，不代表稳定版承诺。
 
 ## 待发布
 
@@ -41,6 +42,17 @@
 - **Android 本地 ZIP 选择不支持**：APK 严格仅 `INTERNET` 零存储权限，`folder_picker` 在移动端无原生实现；可用"载入内置示例 ZIP 包"或文本导入。Android SAF（`ACTION_OPEN_DOCUMENT`）可作为后续方案，本版未启用。
 - **本轮矩阵实测受本机网络限制**：49 项导入目标中 36 项为 `TRANSPORT_TIMEOUT`，与本机对 `www.google.com` 直连超时一致；这批结果不构成"服务不可用"或地区判定结论。
 
+
+## [v0.1.0-beta.2] - 2026-12-04
+
+第二个公开测试版，构建提交 `60b166f`。相对 beta.1：
+
+- **用户主动重测**：结果页/详情页勾选目标发起，绝不自动重试、不覆盖历史 run；局部重测后列表不缩水，新结果替换被重测项，其余保留原记录及来源 run_id。
+- **结果页按优化1原型重构**：完整表 4 列无操作列；极简卡片回归原型结构；宽屏点服务开右侧详情分栏（Esc/× 关闭）；窄屏与 Android 按同一思想适配。
+- **服务返回地区展示修正**：Google 新闻/YouTube 已提取 `edition.gl` 但按红线不投出口地区票，改为显示"仅观察到服务版次 XX，服务地区未观测"，不冒充地区。
+- **服务返回逻辑扩展点**：`ServiceObserved.method` 记录检查方法族（EDITION/EGRESS/POLICY/HTTP），仅元数据不参与判定。
+
+验收：320 tests passed / 0 failed / 3 ignored；clippy 0 warning；ui_audit 0 项未达标；7 个平台产物校验通过。
 
 ## [v0.1.0-beta.1] - 2026-11-24
 
@@ -121,5 +133,6 @@
 - `parallaxe selftest --offline` = 28 / 0；`check --headless --profile google-all` = 107 选中 / 0 覆盖 / 退出码 3。
 - 三端 parity 回放 10/10；i18n / schema / 字体覆盖 / 布局 / 插件契约测试全部通过。
 
-[Unreleased]: https://github.com/ijay11111/parallaxe-box/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/ijay11111/parallaxe-box/compare/v0.1.0-beta.2...HEAD
+[v0.1.0-beta.2]: https://github.com/ijay11111/parallaxe-box/releases/tag/v0.1.0-beta.2
 [v0.1.0-beta.1]: https://github.com/ijay11111/parallaxe-box/releases/tag/v0.1.0-beta.1
