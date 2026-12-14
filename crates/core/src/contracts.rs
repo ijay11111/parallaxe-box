@@ -556,6 +556,22 @@ pub struct GuardPlan {
     pub source_run_id: Option<String>,
 }
 
+/// 合并视图导出的逐项来源记录（beta3 G2）。
+///
+/// 仅在导出包含局部重测保留结果的合并视图时填充；单轮检测报告的 `source_ledger`
+/// 为空并在序列化时省略。该结构纯属只读溯源元数据，不参与任何判定、覆盖率、
+/// 请求计数或 Guard 输入计算。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceLedgerEntry {
+    pub target_id: String,
+    pub source_run_id: String,
+    pub observed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
+}
+
 /// 报告封套（`parallaxe.report/v1`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
@@ -582,6 +598,11 @@ pub struct Report {
     pub simulated_request_count: u64,
     pub termination: Termination,
     pub exit_code: u8,
+    /// Optional per-target provenance table populated only when exporting a merged
+    /// partial-reprobe view. Single-run reports keep this empty (omitted from JSON).
+    /// Never replaces current-run `network_request_count`, `coverage`, or Guard inputs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_ledger: Vec<SourceLedgerEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -624,7 +645,39 @@ impl Report {
             simulated_request_count: 0,
             termination: Termination::Complete,
             exit_code: 0,
+            source_ledger: Vec::new(),
         }
+    }
+
+    /// 是否为包含逐项来源表的历史合并视图报告（单轮检测报告为 false）。
+    pub fn is_merged_view(&self) -> bool {
+        !self.source_ledger.is_empty()
+    }
+
+    /// 按目标 ID 查询来源表记录（只读查询，无来源时返回 None）。
+    pub fn source_entry_for(&self, target_id: &str) -> Option<&SourceLedgerEntry> {
+        self.source_ledger
+            .iter()
+            .find(|entry| entry.target_id == target_id)
+    }
+
+    /// 来源于更早轮次的条目数（仅由 `source_ledger` 自身统计，不改本轮请求数或覆盖率）。
+    pub fn inherited_source_count(&self) -> usize {
+        self.source_ledger
+            .iter()
+            .filter(|entry| entry.source_run_id != self.run_id)
+            .count()
+    }
+
+    /// 来源于当前轮次的条目数（单轮报告无来源表时等于 `results.len()`）。
+    pub fn current_run_source_count(&self) -> usize {
+        if self.source_ledger.is_empty() {
+            return self.results.len();
+        }
+        self.source_ledger
+            .iter()
+            .filter(|entry| entry.source_run_id == self.run_id)
+            .count()
     }
 }
 

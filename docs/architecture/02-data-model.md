@@ -12,13 +12,13 @@
 | `Result` | `target: TargetId; state: State; reason: string?; confidence: Confidence; source: Source?; path: Path; duration_ms, request_count: u64; evidence: Evidence[]; region_layers: LayerValue[]; observed: EvidenceId[]; conflicts: Conflict[]; agreement: Agreement[]; expectation?: {key,expected,actual:string?,status}; origin?: string; consent_version?: string; imported_at?: time; rule_digest?: string; eligibility_notes?: EligibilityNote[]; transport, service_observed, risk_signal, local_policy: object`。所有引用都在本目标内解析；`elapsed_ms` 如兼容旧输入仅同值，默认输出 `duration_ms`；用户导入的目标或规则产生结果时显式输出 `origin="USER_IMPORTED"`、`consent_version`、`imported_at`、`rule_digest` |
 | `Coverage` | `catalog_size, selected_count: u64; covered: [{target,request_count,http_received:bool}]; uncovered: [{target,selected:bool,reason}]`。目录快照内每个 ID 恰出现一次。首个传输尝试即算覆盖（TLS 失败也算）；仅排队、策略拒绝、未选均未覆盖。fixture 用同一口径描述**模拟**尝试并标记模式；已启动后取消所见事实仍保留 |
 | `GuardPlan` | `plan_id, run_id: string; selected_by: USER; operation: PREVIEW; candidates,affected_domains,affected_services,affected_shared_paths: string[]; impact_closure: [{node,via:node?,role,kind,source_ref}]; reasons: string[]; primary_reason: string?; safe_to_apply,closure_complete: bool; applied: false; rollback,limitations: string[]; effect_scope: LOCAL_TRAFFIC_ONLY; remote_account_impact: NOT_PROVABLE; shared_egress_guarantee: UNPROVEN`。纸面准入与 P0 可执行权限不同；见 [06](06-dependencies.md) |
-| `Report` | `{schema:"parallaxe.report/v1",tool:"parallaxe-box",version:string,generated_at:time,run_id:string,mode:ONLINE或FIXTURE,results:Result[],coverage:Coverage,plans:GuardPlan[],wall_duration_ms:u64,network_request_count:u64,simulated_request_count:u64,termination:string,exit_code:0..3}`。目标按目录顺序稳定输出，事件则按提交顺序。未覆盖项没发请求，不伪造 Result；致命错误的部分报告须显式标失败 |
+| `Report` | `{schema:"parallaxe.report/v1",tool:"parallaxe-box",version:string,generated_at:time,run_id:string,mode:ONLINE或FIXTURE,scope?:"ANDROID_SIMULATED_USER",origin?:string,autonomous_mode?:bool,results:Result[],coverage:Coverage,plans:GuardPlan[],wall_duration_ms:u64,network_request_count:u64,simulated_request_count:u64,termination:string,exit_code:0..3,source_ledger?:[{target_id,source_run_id,observed_at,path_id?,evidence_refs?}]}`。目标按目录顺序稳定输出，事件则按提交顺序。未覆盖项没发请求，不伪造 Result；致命错误的部分报告须显式标失败。单轮报告省略 `source_ledger`；合并视图导出时由 `source_ledger` 逐项标明原始轮次并显式视为历史汇总，绝不用汇总数据替代本轮 `network_request_count`、覆盖率或 Guard 输入 |
 
 `Confidence = HIGH / MEDIUM / LOW / NONE`，针对某一 claim；`Source = OFFICIAL_DOC / DIRECT_ANONYMOUS_OBSERVATION / COMMUNITY_REPORT / LEGACY_CODE / INFERENCE`，是来源而非等级换算。合成 fixture 保留样本模拟的来源类别，但必须标 `fixture=true` 和 `mode=FIXTURE`，不能作为真实观测引用。`LayerValue={layer,value:string?,reason:string?}`；七层固定列出 `EGRESS_NETWORK / SERVICE_POLICY / ACCOUNT / PAYMENTS / PREFERENCE / DEVICE / CLOUD`。私人账号、付款、保存偏好与实际项目配置不采，值 null、原因 `NOT_OBSERVABLE_ANONYMOUSLY`；设备为 `NOT_COLLECTED`。公开版次在 PREFERENCE 标 `PUBLIC_EDITION`，不是该用户的偏好。
 
 | 四层结果 | Result 中的最小信息 |
 |---|---|
-| `transport` | `attempts:[{family,phase,connect_ms:u64?,first_byte_ms:u64?,http_status:u64?,fallback:bool,request_sent:bool}]`、`path_diagnostic:string?`；v6 慢/失败、仅 v6 出口、解析器和独立 QUIC 诊断不折算成地区 |
+| `transport` | `attempts:[{family,phase,connect_ms:u64?,first_byte_ms:u64?,http_status:u64?,fallback:bool,request_sent:bool}]`、`path_diagnostic:string?`、`redirect_hops?:[{hop:u32,status:u16,host:string,location_host?:string,location_path?:string,blocked_reason?:string}]`；v6 慢/失败、仅 v6 出口、解析器和独立 QUIC 诊断不折算成地区 |
 | `service_observed` | `surface:string, observed_country:string?, evidence_ids:string[], reason:string?, method:string?`；`method` 是本服务实际采用的返回地区检查方法族（EDITION/EGRESS/POLICY/HTTP），仅元数据不参与判定；服务字段缺失不能拿 CF、语言或 CDN 机房补值 |
 | `risk_signal` | `markers:string[], evidence_ids:string[], reason:string?`；429/挑战/未说明的 403 只记迹象，不能当作封国或账号状态 |
 | `local_policy` | `protected,guard_eligible:bool; plan_id:string?; reason:string?`；表达本机保护/预览，不代表远端判定变化 |
@@ -73,30 +73,549 @@
 
 ## 可提取的报告 JSON Schema（v1）
 
-为保持阶段 1 只交付 Markdown/TOML，下方唯一 JSON 代码块即机器可读 schema，不另建 JSON 文件。只覆盖规范化**输出**（旧 `elapsed_ms` 在输入边界处理）；ID 引用、七层逐项唯一、覆盖集合互斥、事件顺序与退出码优先级是上面的语义约束，不由结构验证替代。终结事件的 `payload.report.exit_code` 即 GUI 所需的终态严重度；不另存第二个 severity 字段。
+报告 JSON Schema 的**唯一事实来源**已集中到版本化文件 [`report-v1.schema.json`](./report-v1.schema.json)（schema 标识保持 `parallaxe.report/v1` 不变，仅补齐 Rust 实际输出的可选字段声明，仍保留严格的 `additionalProperties: false` 校验）。下方 JSON 代码块由该文件同步生成（通过 `python tools/check_parallaxe_schema.py . --sync-doc` 同步，并在 `crates/core/tests/schema_contract.rs` 与 CI 中校验两者完全一致，防止文档与实现再次漂移）。
 
+只覆盖规范化**输出**（旧 `elapsed_ms` 在输入边界处理）；ID 引用、七层逐项唯一、覆盖集合互斥、事件顺序与退出码优先级是上面的语义约束，不由结构验证替代。终结事件的 `payload.report.exit_code` 即 GUI 所需的终态严重度；不另存第二个 severity 字段。
+
+<!-- BEGIN:GENERATED_FROM report-v1.schema.json -->
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://parallaxe.box/schemas/report-v1.schema.json",
+  "title": "Parallaxe Box Report v1",
   "type": "object",
-  "properties": {"schema":{"const":"parallaxe.report/v1"},"tool":{"const":"parallaxe-box"},"version":{"type":"string"},"generated_at":{"$ref":"#/$defs/time"},"run_id":{"type":"string"},"mode":{"enum":["ONLINE","FIXTURE"]},"results":{"type":"array","items":{"$ref":"#/$defs/result"}},"coverage":{"$ref":"#/$defs/coverage"},"plans":{"type":"array","items":{"$ref":"#/$defs/plan"}},"wall_duration_ms":{"$ref":"#/$defs/u64"},"network_request_count":{"$ref":"#/$defs/u64"},"simulated_request_count":{"$ref":"#/$defs/u64"},"termination":{"enum":["COMPLETE","CANCELLED","GLOBAL_TIMEOUT","FAILED","PARTIAL"]},"exit_code":{"enum":[0,1,2,3]}},
-  "required": ["schema","tool","version","generated_at","run_id","mode","results","coverage","plans","wall_duration_ms","network_request_count","simulated_request_count","termination","exit_code"],
+  "properties": {
+    "schema": { "const": "parallaxe.report/v1" },
+    "tool": { "const": "parallaxe-box" },
+    "version": { "type": "string" },
+    "generated_at": { "$ref": "#/$defs/time" },
+    "run_id": { "type": "string" },
+    "mode": { "enum": ["ONLINE", "FIXTURE"] },
+    "scope": { "enum": ["ANDROID_SIMULATED_USER"] },
+    "origin": { "type": "string" },
+    "autonomous_mode": { "type": "boolean" },
+    "results": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/result" }
+    },
+    "coverage": { "$ref": "#/$defs/coverage" },
+    "plans": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/plan" }
+    },
+    "wall_duration_ms": { "$ref": "#/$defs/u64" },
+    "network_request_count": { "$ref": "#/$defs/u64" },
+    "simulated_request_count": { "$ref": "#/$defs/u64" },
+    "termination": {
+      "enum": ["COMPLETE", "CANCELLED", "GLOBAL_TIMEOUT", "FAILED", "PARTIAL"]
+    },
+    "exit_code": { "enum": [0, 1, 2, 3] },
+    "source_ledger": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/source_ledger_entry" }
+    }
+  },
+  "required": [
+    "schema",
+    "tool",
+    "version",
+    "generated_at",
+    "run_id",
+    "mode",
+    "results",
+    "coverage",
+    "plans",
+    "wall_duration_ms",
+    "network_request_count",
+    "simulated_request_count",
+    "termination",
+    "exit_code"
+  ],
   "additionalProperties": false,
   "$defs": {
-    "u64": {"type":"integer","minimum":0,"maximum":18446744073709551615},
-    "time": {"type":"string","format":"date-time"},
-    "confidence": {"enum":["HIGH","MEDIUM","LOW","NONE"]},
-    "source": {"enum":["OFFICIAL_DOC","DIRECT_ANONYMOUS_OBSERVATION","COMMUNITY_REPORT","LEGACY_CODE","INFERENCE"]},
-    "state": {"enum":["OK","RESTRICTED","BLOCKED","REACHABLE_ONLY","LOCAL_PATH_ERROR","CONFLICT","UNKNOWN","SIGNAL_STALE","UNSUPPORTED"]},
-    "layer": {"enum":["EGRESS_NETWORK","SERVICE_POLICY","ACCOUNT","PAYMENTS","PREFERENCE","DEVICE","CLOUD"]},
-    "path": {"type":"object","properties":{"path_id":{"type":"string"},"requested_family":{"enum":["AUTO","V4","V6"]},"proxy_mode":{"type":"string"},"interface_ref":{"anyOf":[{"type":"string"},{"type":"null"}]},"proxy_ref":{"anyOf":[{"type":"string"},{"type":"null"}]},"observed_interface":{"anyOf":[{"type":"string"},{"type":"null"}]},"observed_family":{"anyOf":[{"enum":["V4","V6"]},{"type":"null"}]},"resolver_path":{"anyOf":[{"type":"string"},{"type":"null"}]},"connected_peer_ref":{"anyOf":[{"type":"string"},{"type":"null"}]},"http_egress_ref":{"anyOf":[{"type":"string"},{"type":"null"}]},"bind_status":{"enum":["NOT_REQUESTED","VERIFIED","UNSUPPORTED","UNKNOWN"]},"via_tun":{"anyOf":[{"type":"boolean"},{"type":"null"}]},"reason":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["path_id","requested_family","proxy_mode","interface_ref","proxy_ref","observed_interface","observed_family","resolver_path","connected_peer_ref","http_egress_ref","bind_status","via_tun","reason"],"additionalProperties":false},
-    "evidence": {"type":"object","properties":{"id":{"type":"string"},"target_id":{"type":"string"},"sample_id":{"type":"string"},"rule_id":{"type":"string"},"rule_version":{"$ref":"#/$defs/u64"},"observed_at":{"$ref":"#/$defs/time"},"layer":{"anyOf":[{"$ref":"#/$defs/layer"},{"const":"TRANSPORT"}]},"claim":{"type":"string"},"value":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/u64"},{"type":"boolean"},{"type":"null"}]},"source_type":{"$ref":"#/$defs/source"},"source_ref":{"type":"string"},"confidence":{"$ref":"#/$defs/confidence"},"path_id":{"type":"string"},"origin":{"type":"string"},"reason":{"anyOf":[{"type":"string"},{"type":"null"}]},"fixture":{"type":"boolean"},"freshness":{"$ref":"#/$defs/freshness"}},"required":["id","target_id","sample_id","rule_id","rule_version","observed_at","layer","claim","value","source_type","source_ref","confidence","path_id","origin","reason","fixture","freshness"],"additionalProperties":false},
-    "attempt": {"type":"object","properties":{"family":{"enum":["AUTO","V4","V6","UNKNOWN"]},"phase":{"type":"string"},"connect_ms":{"anyOf":[{"$ref":"#/$defs/u64"},{"type":"null"}]},"first_byte_ms":{"anyOf":[{"$ref":"#/$defs/u64"},{"type":"null"}]},"http_status":{"anyOf":[{"type":"integer","minimum":100,"maximum":599},{"type":"null"}]},"fallback":{"type":"boolean"},"request_sent":{"type":"boolean"}},"required":["family","phase","connect_ms","first_byte_ms","http_status","fallback","request_sent"],"additionalProperties":false},
-    "destination": {"type":"object","properties":{"peer_role":{"enum":["DIRECT_SOCKET","PROXY_NODE","NOT_OBSERVED"]},"resolved_count":{"type":"integer","minimum":0},"resolved_v6":{"type":"integer","minimum":0},"peer_observed":{"type":"boolean"},"resolved_addresses":{"type":"array","items":{"type":"string"}},"peer_address":{"type":["string","null"]},"address_consistency":{"enum":["MATCH","MISMATCH","PROXY_NOT_COMPARABLE","NOT_OBSERVED"]},"resolved_countries":{"type":"array","items":{"type":"string"}},"peer_country":{"type":["string","null"]},"peer_asn":{"type":["integer","null"]},"expected_country":{"type":["string","null"]},"region_consistency":{"enum":["MATCH","MISMATCH","PROXY_NOT_COMPARABLE","NOT_OBSERVED"]}},"required":["peer_role","resolved_count","resolved_v6","peer_observed","resolved_addresses","peer_address","address_consistency","resolved_countries","peer_country","peer_asn","expected_country","region_consistency"],"additionalProperties":false},
-    "result": {"type":"object","properties":{"destination":{"$ref":"#/$defs/destination"},"target":{"type":"string"},"state":{"$ref":"#/$defs/state"},"reason":{"anyOf":[{"type":"string"},{"type":"null"}]},"confidence":{"$ref":"#/$defs/confidence"},"source":{"anyOf":[{"$ref":"#/$defs/source"},{"type":"null"}]},"path":{"$ref":"#/$defs/path"},"duration_ms":{"$ref":"#/$defs/u64"},"request_count":{"$ref":"#/$defs/u64"},"evidence":{"type":"array","items":{"$ref":"#/$defs/evidence"}},"region_layers":{"type":"array","items":{"type":"object","properties":{"layer":{"$ref":"#/$defs/layer"},"value":{"anyOf":[{"type":"string"},{"type":"null"}]},"reason":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["layer","value","reason"],"additionalProperties":false},"minItems":7,"maxItems":7},"observed":{"type":"array","items":{"type":"string"}},"conflicts":{"type":"array","items":{"type":"object","properties":{"claim":{"type":"string"},"evidence_ids":{"type":"array","items":{"type":"string"}}},"required":["claim","evidence_ids"],"additionalProperties":false}},"agreement":{"type":"array","items":{"type":"object","properties":{"bucket":{"type":"string"},"votes":{"type":"array","items":{"type":"object","properties":{"value":{"type":"string"},"sample_ids":{"type":"array","items":{"type":"string"}}},"required":["value","sample_ids"],"additionalProperties":false}},"winner":{"anyOf":[{"type":"string"},{"type":"null"}]},"tie":{"type":"boolean"}},"required":["bucket","votes","winner","tie"],"additionalProperties":false}},"transport":{"type":"object","properties":{"attempts":{"type":"array","items":{"$ref":"#/$defs/attempt"}},"path_diagnostic":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["attempts","path_diagnostic"],"additionalProperties":false},"service_observed":{"type":"object","properties":{"surface":{"type":"string"},"observed_country":{"anyOf":[{"type":"string"},{"type":"null"}]},"evidence_ids":{"type":"array","items":{"type":"string"}},"reason":{"anyOf":[{"type":"string"},{"type":"null"}]},"method":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["surface","observed_country","evidence_ids","reason"],"additionalProperties":false},"risk_signal":{"type":"object","properties":{"markers":{"type":"array","items":{"type":"string"}},"evidence_ids":{"type":"array","items":{"type":"string"}},"reason":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["markers","evidence_ids","reason"],"additionalProperties":false},"local_policy":{"type":"object","properties":{"protected":{"type":"boolean"},"guard_eligible":{"type":"boolean"},"plan_id":{"anyOf":[{"type":"string"},{"type":"null"}]},"reason":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["protected","guard_eligible","plan_id","reason"],"additionalProperties":false},"expectation":{"type":"object","properties":{"key":{"type":"string"},"expected":{"type":"string"},"actual":{"anyOf":[{"type":"string"},{"type":"null"}]},"status":{"enum":["MATCH","MISMATCH","NOT_OBSERVABLE"]}},"required":["key","expected","actual","status"],"additionalProperties":false},"origin":{"type":"string"},"consent_version":{"type":"string"},"imported_at":{"$ref":"#/$defs/time"},"rule_digest":{"type":"string"},"eligibility_notes":{"type":"array","items":{"type":"object","properties":{"category":{"const":"ENTITLEMENT_GATE"},"summary_key":{"type":"string"},"source_url":{"type":"string"},"verified":{"const":false}},"required":["category","summary_key","source_url","verified"],"additionalProperties":false}}},"required":["target","state","reason","confidence","source","path","duration_ms","request_count","evidence","region_layers","observed","conflicts","agreement","transport","service_observed","risk_signal","local_policy"],"additionalProperties":false},
-    "coverage": {"type":"object","properties":{"catalog_size":{"$ref":"#/$defs/u64"},"selected_count":{"$ref":"#/$defs/u64"},"covered":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"request_count":{"$ref":"#/$defs/u64"},"http_received":{"type":"boolean"}},"required":["target","request_count","http_received"],"additionalProperties":false}},"uncovered":{"type":"array","items":{"type":"object","properties":{"target":{"type":"string"},"selected":{"type":"boolean"},"reason":{"type":"string"}},"required":["target","selected","reason"],"additionalProperties":false}}},"required":["catalog_size","selected_count","covered","uncovered"],"additionalProperties":false},
-    "plan": {"type":"object","properties":{"plan_id":{"type":"string"},"run_id":{"type":"string"},"selected_by":{"const":"USER"},"operation":{"const":"PREVIEW"},"candidates":{"type":"array","items":{"type":"string"}},"affected_domains":{"type":"array","items":{"type":"string"}},"affected_services":{"type":"array","items":{"type":"string"}},"affected_shared_paths":{"type":"array","items":{"type":"string"}},"impact_closure":{"type":"array","items":{"type":"object","properties":{"node":{"type":"string"},"via":{"anyOf":[{"type":"string"},{"type":"null"}]},"kind":{"type":"string"},"source_ref":{"type":"string"},"role":{"enum":["AFFECTED","ASSOCIATED"]}},"required":["node","via","kind","source_ref","role"],"additionalProperties":false}},"reasons":{"type":"array","items":{"type":"string"}},"primary_reason":{"anyOf":[{"type":"string"},{"type":"null"}]},"safe_to_apply":{"type":"boolean"},"closure_complete":{"type":"boolean"},"applied":{"const":false},"rollback":{"type":"array","items":{"type":"string"}},"limitations":{"type":"array","items":{"type":"string"}},"effect_scope":{"const":"LOCAL_TRAFFIC_ONLY"},"remote_account_impact":{"const":"NOT_PROVABLE"},"shared_egress_guarantee":{"const":"UNPROVEN"},"source_run_id":{"type":"string"}},"required":["plan_id","run_id","selected_by","operation","candidates","affected_domains","affected_services","affected_shared_paths","impact_closure","reasons","primary_reason","safe_to_apply","closure_complete","applied","rollback","limitations","effect_scope","remote_account_impact","shared_egress_guarantee"],"additionalProperties":false},
-    "freshness": {"type":"object","properties":{"status":{"enum":["CURRENT","MISSING","STALE","HISTORICAL","NOT_TRACKED"]},"last_hit_at":{"anyOf":[{"$ref":"#/$defs/time"},{"type":"null"}]},"comparable_misses":{"$ref":"#/$defs/u64"}},"required":["status","last_hit_at","comparable_misses"],"additionalProperties":false}
+    "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+    "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
+    "time": { "type": "string", "format": "date-time" },
+    "confidence": { "enum": ["HIGH", "MEDIUM", "LOW", "NONE"] },
+    "source": {
+      "enum": [
+        "OFFICIAL_DOC",
+        "DIRECT_ANONYMOUS_OBSERVATION",
+        "COMMUNITY_REPORT",
+        "LEGACY_CODE",
+        "INFERENCE"
+      ]
+    },
+    "state": {
+      "enum": [
+        "OK",
+        "RESTRICTED",
+        "BLOCKED",
+        "REACHABLE_ONLY",
+        "LOCAL_PATH_ERROR",
+        "CONFLICT",
+        "UNKNOWN",
+        "SIGNAL_STALE",
+        "UNSUPPORTED"
+      ]
+    },
+    "layer": {
+      "enum": [
+        "EGRESS_NETWORK",
+        "SERVICE_POLICY",
+        "ACCOUNT",
+        "PAYMENTS",
+        "PREFERENCE",
+        "DEVICE",
+        "CLOUD"
+      ]
+    },
+    "path": {
+      "type": "object",
+      "properties": {
+        "path_id": { "type": "string" },
+        "requested_family": { "enum": ["AUTO", "V4", "V6"] },
+        "proxy_mode": { "type": "string" },
+        "interface_ref": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "proxy_ref": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "observed_interface": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "observed_family": { "anyOf": [{ "enum": ["V4", "V6"] }, { "type": "null" }] },
+        "resolver_path": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "connected_peer_ref": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "http_egress_ref": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "bind_status": { "enum": ["NOT_REQUESTED", "VERIFIED", "UNSUPPORTED", "UNKNOWN"] },
+        "via_tun": { "anyOf": [{ "type": "boolean" }, { "type": "null" }] },
+        "reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+      },
+      "required": [
+        "path_id",
+        "requested_family",
+        "proxy_mode",
+        "interface_ref",
+        "proxy_ref",
+        "observed_interface",
+        "observed_family",
+        "resolver_path",
+        "connected_peer_ref",
+        "http_egress_ref",
+        "bind_status",
+        "via_tun",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "evidence": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "target_id": { "type": "string" },
+        "sample_id": { "type": "string" },
+        "rule_id": { "type": "string" },
+        "rule_version": { "$ref": "#/$defs/u64" },
+        "observed_at": { "$ref": "#/$defs/time" },
+        "layer": { "anyOf": [{ "$ref": "#/$defs/layer" }, { "const": "TRANSPORT" }] },
+        "claim": { "type": "string" },
+        "value": {
+          "anyOf": [
+            { "type": "string" },
+            { "$ref": "#/$defs/u64" },
+            { "type": "boolean" },
+            { "type": "null" }
+          ]
+        },
+        "source_type": { "$ref": "#/$defs/source" },
+        "source_ref": { "type": "string" },
+        "confidence": { "$ref": "#/$defs/confidence" },
+        "path_id": { "type": "string" },
+        "origin": { "type": "string" },
+        "reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "fixture": { "type": "boolean" },
+        "freshness": { "$ref": "#/$defs/freshness" }
+      },
+      "required": [
+        "id",
+        "target_id",
+        "sample_id",
+        "rule_id",
+        "rule_version",
+        "observed_at",
+        "layer",
+        "claim",
+        "value",
+        "source_type",
+        "source_ref",
+        "confidence",
+        "path_id",
+        "origin",
+        "reason",
+        "fixture",
+        "freshness"
+      ],
+      "additionalProperties": false
+    },
+    "attempt": {
+      "type": "object",
+      "properties": {
+        "family": { "enum": ["AUTO", "V4", "V6", "UNKNOWN"] },
+        "phase": { "type": "string" },
+        "connect_ms": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "first_byte_ms": { "anyOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "http_status": {
+          "anyOf": [
+            { "type": "integer", "minimum": 100, "maximum": 599 },
+            { "type": "null" }
+          ]
+        },
+        "fallback": { "type": "boolean" },
+        "request_sent": { "type": "boolean" }
+      },
+      "required": [
+        "family",
+        "phase",
+        "connect_ms",
+        "first_byte_ms",
+        "http_status",
+        "fallback",
+        "request_sent"
+      ],
+      "additionalProperties": false
+    },
+    "redirect_hop": {
+      "type": "object",
+      "properties": {
+        "hop": { "$ref": "#/$defs/u32" },
+        "status": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "host": { "type": "string" },
+        "location_host": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "location_path": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "blocked_reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+      },
+      "required": ["hop", "status", "host"],
+      "additionalProperties": false
+    },
+    "source_ledger_entry": {
+      "type": "object",
+      "properties": {
+        "target_id": { "type": "string", "minLength": 1 },
+        "source_run_id": { "type": "string", "minLength": 1 },
+        "observed_at": { "$ref": "#/$defs/time" },
+        "path_id": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "evidence_refs": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "required": ["target_id", "source_run_id", "observed_at"],
+      "additionalProperties": false
+    },
+    "destination": {
+      "type": "object",
+      "properties": {
+        "peer_role": { "enum": ["DIRECT_SOCKET", "PROXY_NODE", "NOT_OBSERVED"] },
+        "resolved_count": { "type": "integer", "minimum": 0 },
+        "resolved_v6": { "type": "integer", "minimum": 0 },
+        "peer_observed": { "type": "boolean" },
+        "resolved_addresses": { "type": "array", "items": { "type": "string" } },
+        "peer_address": { "type": ["string", "null"] },
+        "address_consistency": {
+          "enum": ["MATCH", "MISMATCH", "PROXY_NOT_COMPARABLE", "NOT_OBSERVED"]
+        },
+        "resolved_countries": { "type": "array", "items": { "type": "string" } },
+        "peer_country": { "type": ["string", "null"] },
+        "peer_asn": { "type": ["integer", "null"] },
+        "expected_country": { "type": ["string", "null"] },
+        "region_consistency": {
+          "enum": ["MATCH", "MISMATCH", "PROXY_NOT_COMPARABLE", "NOT_OBSERVED"]
+        }
+      },
+      "required": [
+        "peer_role",
+        "resolved_count",
+        "resolved_v6",
+        "peer_observed",
+        "resolved_addresses",
+        "peer_address",
+        "address_consistency",
+        "resolved_countries",
+        "peer_country",
+        "peer_asn",
+        "expected_country",
+        "region_consistency"
+      ],
+      "additionalProperties": false
+    },
+    "result": {
+      "type": "object",
+      "properties": {
+        "destination": { "$ref": "#/$defs/destination" },
+        "target": { "type": "string" },
+        "state": { "$ref": "#/$defs/state" },
+        "reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "confidence": { "$ref": "#/$defs/confidence" },
+        "source": { "anyOf": [{ "$ref": "#/$defs/source" }, { "type": "null" }] },
+        "path": { "$ref": "#/$defs/path" },
+        "duration_ms": { "$ref": "#/$defs/u64" },
+        "request_count": { "$ref": "#/$defs/u64" },
+        "evidence": { "type": "array", "items": { "$ref": "#/$defs/evidence" } },
+        "region_layers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "layer": { "$ref": "#/$defs/layer" },
+              "value": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+              "reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+            },
+            "required": ["layer", "value", "reason"],
+            "additionalProperties": false
+          },
+          "minItems": 7,
+          "maxItems": 7
+        },
+        "observed": { "type": "array", "items": { "type": "string" } },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "claim": { "type": "string" },
+              "evidence_ids": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["claim", "evidence_ids"],
+            "additionalProperties": false
+          }
+        },
+        "agreement": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "bucket": { "type": "string" },
+              "votes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "value": { "type": "string" },
+                    "sample_ids": { "type": "array", "items": { "type": "string" } }
+                  },
+                  "required": ["value", "sample_ids"],
+                  "additionalProperties": false
+                }
+              },
+              "winner": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+              "tie": { "type": "boolean" }
+            },
+            "required": ["bucket", "votes", "winner", "tie"],
+            "additionalProperties": false
+          }
+        },
+        "transport": {
+          "type": "object",
+          "properties": {
+            "attempts": { "type": "array", "items": { "$ref": "#/$defs/attempt" } },
+            "path_diagnostic": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "redirect_hops": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/redirect_hop" }
+            }
+          },
+          "required": ["attempts", "path_diagnostic"],
+          "additionalProperties": false
+        },
+        "service_observed": {
+          "type": "object",
+          "properties": {
+            "surface": { "type": "string" },
+            "observed_country": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "evidence_ids": { "type": "array", "items": { "type": "string" } },
+            "reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "method": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+          },
+          "required": ["surface", "observed_country", "evidence_ids", "reason"],
+          "additionalProperties": false
+        },
+        "risk_signal": {
+          "type": "object",
+          "properties": {
+            "markers": { "type": "array", "items": { "type": "string" } },
+            "evidence_ids": { "type": "array", "items": { "type": "string" } },
+            "reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+          },
+          "required": ["markers", "evidence_ids", "reason"],
+          "additionalProperties": false
+        },
+        "local_policy": {
+          "type": "object",
+          "properties": {
+            "protected": { "type": "boolean" },
+            "guard_eligible": { "type": "boolean" },
+            "plan_id": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] }
+          },
+          "required": ["protected", "guard_eligible", "plan_id", "reason"],
+          "additionalProperties": false
+        },
+        "expectation": {
+          "type": "object",
+          "properties": {
+            "key": { "type": "string" },
+            "expected": { "type": "string" },
+            "actual": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+            "status": { "enum": ["MATCH", "MISMATCH", "NOT_OBSERVABLE"] }
+          },
+          "required": ["key", "expected", "actual", "status"],
+          "additionalProperties": false
+        },
+        "origin": { "type": "string" },
+        "consent_version": { "type": "string" },
+        "imported_at": { "$ref": "#/$defs/time" },
+        "rule_digest": { "type": "string" },
+        "eligibility_notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "category": { "const": "ENTITLEMENT_GATE" },
+              "summary_key": { "type": "string" },
+              "source_url": { "type": "string" },
+              "verified": { "const": false }
+            },
+            "required": ["category", "summary_key", "source_url", "verified"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "target",
+        "state",
+        "reason",
+        "confidence",
+        "source",
+        "path",
+        "duration_ms",
+        "request_count",
+        "evidence",
+        "region_layers",
+        "observed",
+        "conflicts",
+        "agreement",
+        "transport",
+        "service_observed",
+        "risk_signal",
+        "local_policy"
+      ],
+      "additionalProperties": false
+    },
+    "coverage": {
+      "type": "object",
+      "properties": {
+        "catalog_size": { "$ref": "#/$defs/u64" },
+        "selected_count": { "$ref": "#/$defs/u64" },
+        "covered": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "target": { "type": "string" },
+              "request_count": { "$ref": "#/$defs/u64" },
+              "http_received": { "type": "boolean" }
+            },
+            "required": ["target", "request_count", "http_received"],
+            "additionalProperties": false
+          }
+        },
+        "uncovered": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "target": { "type": "string" },
+              "selected": { "type": "boolean" },
+              "reason": { "type": "string" }
+            },
+            "required": ["target", "selected", "reason"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["catalog_size", "selected_count", "covered", "uncovered"],
+      "additionalProperties": false
+    },
+    "plan": {
+      "type": "object",
+      "properties": {
+        "plan_id": { "type": "string" },
+        "run_id": { "type": "string" },
+        "selected_by": { "const": "USER" },
+        "operation": { "const": "PREVIEW" },
+        "candidates": { "type": "array", "items": { "type": "string" } },
+        "affected_domains": { "type": "array", "items": { "type": "string" } },
+        "affected_services": { "type": "array", "items": { "type": "string" } },
+        "affected_shared_paths": { "type": "array", "items": { "type": "string" } },
+        "impact_closure": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "node": { "type": "string" },
+              "via": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+              "kind": { "type": "string" },
+              "source_ref": { "type": "string" },
+              "role": { "enum": ["AFFECTED", "ASSOCIATED"] }
+            },
+            "required": ["node", "via", "kind", "source_ref", "role"],
+            "additionalProperties": false
+          }
+        },
+        "reasons": { "type": "array", "items": { "type": "string" } },
+        "primary_reason": { "anyOf": [{ "type": "string" }, { "type": "null" }] },
+        "safe_to_apply": { "type": "boolean" },
+        "closure_complete": { "type": "boolean" },
+        "applied": { "const": false },
+        "rollback": { "type": "array", "items": { "type": "string" } },
+        "limitations": { "type": "array", "items": { "type": "string" } },
+        "effect_scope": { "const": "LOCAL_TRAFFIC_ONLY" },
+        "remote_account_impact": { "const": "NOT_PROVABLE" },
+        "shared_egress_guarantee": { "const": "UNPROVEN" },
+        "source_run_id": { "type": "string" }
+      },
+      "required": [
+        "plan_id",
+        "run_id",
+        "selected_by",
+        "operation",
+        "candidates",
+        "affected_domains",
+        "affected_services",
+        "affected_shared_paths",
+        "impact_closure",
+        "reasons",
+        "primary_reason",
+        "safe_to_apply",
+        "closure_complete",
+        "applied",
+        "rollback",
+        "limitations",
+        "effect_scope",
+        "remote_account_impact",
+        "shared_egress_guarantee"
+      ],
+      "additionalProperties": false
+    },
+    "freshness": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "enum": ["CURRENT", "MISSING", "STALE", "HISTORICAL", "NOT_TRACKED"]
+        },
+        "last_hit_at": { "anyOf": [{ "$ref": "#/$defs/time" }, { "type": "null" }] },
+        "comparable_misses": { "$ref": "#/$defs/u64" }
+      },
+      "required": ["status", "last_hit_at", "comparable_misses"],
+      "additionalProperties": false
+    }
   }
 }
 ```
+<!-- END:GENERATED_FROM report-v1.schema.json -->

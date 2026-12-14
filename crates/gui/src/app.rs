@@ -612,24 +612,51 @@ impl ParallaxeGuiApp {
         Ok(())
     }
 
-    /// 测试/验收：走与界面导出按钮完全相同的渲染 + 写文件路径。
+    /// 测试/验收：走与界面导出按钮完全相同的渲染 + 写文件路径（单轮报告，不含历史合并表）。
     pub fn export_active_report_for_test(
         &self,
         format: ExportFormat,
         path: &PathBuf,
     ) -> Result<(), String> {
+        let run_id = self
+            .state
+            .active_run_id
+            .as_deref()
+            .ok_or_else(|| "没有可导出的运行".to_string())?;
         let run = self
             .state
-            .active_run()
+            .runs
+            .get(run_id)
             .ok_or_else(|| "没有可导出的运行".to_string())?;
-        let report = run
-            .report
-            .as_ref()
+        let copy = self
+            .state
+            .build_export_report(run_id, false, self.show_ip)
             .ok_or_else(|| "运行尚未结束".to_string())?;
-        let mut copy = report.clone();
-        for row in &mut copy.results {
-            row.destination.set_show_ip(self.show_ip);
-        }
+        let text =
+            render_export_locale(&copy, &run.raw_events, format, self.state.current_locale());
+        write_export_file(path, &text)
+    }
+
+    /// 测试/验收：导出包含局部重测逐项来源表的合并视图报告（单轮运行时自动省略 `source_ledger`）。
+    pub fn export_merged_report_for_test(
+        &self,
+        format: ExportFormat,
+        path: &PathBuf,
+    ) -> Result<(), String> {
+        let run_id = self
+            .state
+            .active_run_id
+            .as_deref()
+            .ok_or_else(|| "没有可导出的运行".to_string())?;
+        let run = self
+            .state
+            .runs
+            .get(run_id)
+            .ok_or_else(|| "没有可导出的运行".to_string())?;
+        let copy = self
+            .state
+            .build_export_report(run_id, true, self.show_ip)
+            .ok_or_else(|| "运行尚未结束".to_string())?;
         let text =
             render_export_locale(&copy, &run.raw_events, format, self.state.current_locale());
         write_export_file(path, &text)
@@ -1893,8 +1920,9 @@ impl ParallaxeGuiApp {
                     targets,
                 } => {
                     let source = self.state.runs.get(&source_run_id);
+                    // beta3 G2 红线：Guard 输入严格只取本轮结果，禁止用局部重测历史合并视图替代本轮输入。
                     let source_results = source
-                        .map(|r| r.ordered_results().into_iter().cloned().collect())
+                        .map(|r| r.current_run_results().into_iter().cloned().collect())
                         .unwrap_or_default();
                     self.start(GuiCommand::RequestGuardPreview {
                         is_fixture: source.is_some_and(|r| r.is_fixture),

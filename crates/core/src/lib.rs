@@ -42,7 +42,7 @@ pub use contracts::{
     Coverage, Covered, Event, EventName, Evidence, Expectation, ExpectationStatus, Freshness,
     FreshnessStatus, GuardPlan, Layer, LayerRef, LayerValue, LocalPolicy, Mode, ObservedFamily,
     Path, RedirectHop, Report, RequestedFamily, ResultRecord, RiskSignal, ServiceObserved, Source,
-    State, Termination, TransportLayerResult, Uncovered, Vote, ACCOUNT_MODE,
+    SourceLedgerEntry, State, Termination, TransportLayerResult, Uncovered, Vote, ACCOUNT_MODE,
     BROWSER_PROFILE_SOURCES, CREDENTIAL_SOURCES, EVENT_SCHEMA, REPORT_SCHEMA, SESSION_MODE,
     TOOL_NAME,
 };

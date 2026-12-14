@@ -555,6 +555,8 @@ fn render_prototype_result_body(
             .map(|n| n.to_string())
             .unwrap_or_else(|| src_id.to_string());
         translate(locale, "gui.explain.source.inherited", &[&src_ord])
+    } else if run.imported && run.recorded_source_run_id(&result.target).is_none() {
+        translate(locale, "report.source.unrecorded", &[])
     } else if run.is_fixture {
         translate(locale, "gui.explain.source.fixture", &[])
     } else if result.origin.as_deref() == Some(ORIGIN_AGENT_AUTONOMOUS) {

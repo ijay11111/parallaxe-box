@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use parallaxe_core::contracts::{
-    Coverage, Event, EventName, Evidence, GuardPlan, Mode, Path, Report, ResultRecord, State,
-    Termination,
+    Coverage, Event, EventName, Evidence, GuardPlan, Mode, Path, Report, ResultRecord,
+    SourceLedgerEntry, State, Termination,
 };
 use parallaxe_core::i18n::Locale;
 use serde_json::Value;
@@ -121,6 +121,9 @@ pub struct RunView {
     pub inherited_results: HashMap<String, ResultRecord>,
     pub inherited_result_sources: HashMap<String, String>,
     pub inherited_skipped: Vec<SkippedEntry>,
+    /// beta3 G2：是否由外部/历史报告回读导入，以及报告自带的逐项来源表（旧报告为空）。
+    pub imported: bool,
+    pub imported_source_ledger: HashMap<String, SourceLedgerEntry>,
     pub coverage: Option<Coverage>,
     pub plans: Vec<GuardPlan>,
     pub guard_audit: Option<parallaxe_core::guard::GuardAudit>,
@@ -167,6 +170,8 @@ impl RunView {
             inherited_results: HashMap::new(),
             inherited_result_sources: HashMap::new(),
             inherited_skipped: Vec::new(),
+            imported: false,
+            imported_source_ledger: HashMap::new(),
             coverage: None,
             plans: Vec::new(),
             guard_audit: None,
@@ -183,8 +188,72 @@ impl RunView {
         }
     }
 
+    /// beta3 G2：从已校验的 `Report` 构造只读回读视图（支持含 `source_ledger` 的合并视图与无来源旧报告）。
+    pub fn from_imported_report(report: Report) -> Self {
+        let is_fixture = report.mode == Mode::Fixture;
+        let mut run = RunView::new(report.run_id.clone(), is_fixture);
+        run.running = false;
+        run.imported = true;
+        run.terminal = Some(if report.termination == Termination::Cancelled {
+            TerminalKind::Cancelled
+        } else {
+            TerminalKind::Finished
+        });
+        run.mode = Some(report.mode);
+        run.mode_label = match report.mode {
+            Mode::Online => "ONLINE".to_string(),
+            Mode::Fixture => "FIXTURE".to_string(),
+        };
+        for entry in &report.source_ledger {
+            run.imported_source_ledger
+                .insert(entry.target_id.clone(), entry.clone());
+        }
+        sync_terminal_report(&mut run, report);
+        run
+    }
+
+    /// 仅返回本轮自身产出的结果（排除局部重测继承的历史行，供单轮导出与 Guard 输入使用）。
+    pub fn current_run_results(&self) -> Vec<&ResultRecord> {
+        if self.imported {
+            if let Some(report) = &self.report {
+                return report
+                    .results
+                    .iter()
+                    .filter(|r| !self.is_inherited_result(&r.target))
+                    .collect();
+            }
+        }
+        if let Some(report) = &self.report {
+            return report.results.iter().collect();
+        }
+        self.result_order
+            .iter()
+            .filter_map(|id| self.results_by_target.get(id))
+            .collect()
+    }
+
+    /// 是否包含从更早轮次保留的继承结果。
+    pub fn has_inherited_results(&self) -> bool {
+        (self.reprobe_from.is_some() && !self.inherited_results.is_empty())
+            || self
+                .imported_source_ledger
+                .values()
+                .any(|entry| entry.source_run_id != self.run_id)
+    }
+
+    /// 由来源元数据统计的保留历史项数（独立于本轮请求数与覆盖率）。
+    pub fn inherited_count(&self) -> usize {
+        self.ordered_results()
+            .into_iter()
+            .filter(|r| self.is_inherited_result(&r.target))
+            .count()
+    }
+
     /// 查找本轮新产出的结果（不含从上一轮继承的结果）。
     pub fn fresh_result_for(&self, target_id: &str) -> Option<&ResultRecord> {
+        if self.imported && self.is_inherited_result(target_id) {
+            return None;
+        }
         if let Some(report) = &self.report {
             return report.results.iter().find(|r| r.target == target_id);
         }
@@ -240,11 +309,24 @@ impl RunView {
 
     /// 该目标当前展示的结果是否来自上一轮继承（本轮未产生新结果）。
     pub fn is_inherited_result(&self, target_id: &str) -> bool {
+        if self.imported {
+            return self
+                .imported_source_ledger
+                .get(target_id)
+                .is_some_and(|entry| entry.source_run_id != self.run_id);
+        }
         self.fresh_result_for(target_id).is_none() && self.inherited_results.contains_key(target_id)
     }
 
     /// 该目标当前展示结果的真实来源 `run_id`（继承结果保留原 run_id，不伪造为本轮）。
     pub fn source_run_id_for(&self, target_id: &str) -> &str {
+        if self.imported {
+            return self
+                .imported_source_ledger
+                .get(target_id)
+                .map(|entry| entry.source_run_id.as_str())
+                .unwrap_or(&self.run_id);
+        }
         if self.fresh_result_for(target_id).is_some() {
             return &self.run_id;
         }
@@ -252,6 +334,25 @@ impl RunView {
             .get(target_id)
             .map(String::as_str)
             .unwrap_or(&self.run_id)
+    }
+
+    /// 返回明确记录的来源 `run_id`；导入的旧报告若无 `source_ledger` 则返回 `None`。
+    pub fn recorded_source_run_id(&self, target_id: &str) -> Option<&str> {
+        if self.imported {
+            return self
+                .imported_source_ledger
+                .get(target_id)
+                .map(|entry| entry.source_run_id.as_str());
+        }
+        Some(self.source_run_id_for(target_id))
+    }
+
+    /// 供展示/回读使用的来源轮次文案；缺来源旧报告优雅降级为「原始轮次未记录」。
+    pub fn source_label(&self, target_id: &str, locale: Locale) -> String {
+        match self.recorded_source_run_id(target_id) {
+            Some(src_id) => src_id.to_string(),
+            None => parallaxe_core::i18n::translate(locale, "report.source.unrecorded", &[]),
+        }
     }
 
     /// 合并后的有效跳过列表（本轮跳过 + 继承自来源轮次且尚未产出新结果的跳过项）。
@@ -480,6 +581,96 @@ impl AppState {
     /// 当前勾选的重测目标（稳定排序，供执行端使用）。
     pub fn reprobe_targets(&self) -> Vec<String> {
         self.reprobe_selection.iter().cloned().collect()
+    }
+
+    /// beta3 G2：构造导出报告副本（GUI 零判定：只搬运已有元数据，不重新判定）。
+    ///
+    /// - `include_merged_history == false` 或单轮检测报告：保持当前轮原始 `Report`，`source_ledger` 为空并省略。
+    /// - `include_merged_history == true` 且存在局部重测保留项：填充逐项 `source_ledger` 并输出合并结果行，
+    ///   同时严格保持本轮 `network_request_count`、`simulated_request_count`、`coverage`、`wall_duration_ms`、
+    ///   `termination`、`exit_code` 与 `plans` 原样不变（不以历史数据替代本轮口径）。
+    pub fn build_export_report(
+        &self,
+        run_id: &str,
+        include_merged_history: bool,
+        show_ip: bool,
+    ) -> Option<Report> {
+        let run = self.runs.get(run_id)?;
+        let report = run.report.as_ref()?;
+        let mut copy = report.clone();
+        if !include_merged_history || !run.has_inherited_results() {
+            if run.imported && !copy.source_ledger.is_empty() {
+                copy.results
+                    .retain(|row| !run.is_inherited_result(&row.target));
+            }
+            copy.source_ledger.clear();
+            for row in &mut copy.results {
+                row.destination.set_show_ip(show_ip);
+            }
+            return Some(copy);
+        }
+
+        let ordered = run.ordered_results();
+        let mut merged_results = Vec::with_capacity(ordered.len());
+        let mut ledger = Vec::with_capacity(ordered.len());
+        for rec in ordered {
+            let mut row = rec.clone();
+            row.destination.set_show_ip(show_ip);
+            let source_run_id = run.source_run_id_for(&row.target).to_string();
+            let observed_at = run
+                .imported_source_ledger
+                .get(&row.target)
+                .map(|entry| entry.observed_at.clone())
+                .or_else(|| {
+                    row.evidence
+                        .iter()
+                        .map(|e| e.observed_at.as_str())
+                        .find(|ts| !ts.trim().is_empty())
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    self.runs
+                        .get(&source_run_id)
+                        .and_then(|src| src.report.as_ref())
+                        .map(|rep| rep.generated_at.clone())
+                })
+                .unwrap_or_else(|| copy.generated_at.clone());
+            let path_id = (!row.path.path_id.is_empty()).then(|| row.path.path_id.clone());
+            let evidence_refs: Vec<String> = row.evidence.iter().map(|e| e.id.clone()).collect();
+            ledger.push(SourceLedgerEntry {
+                target_id: row.target.clone(),
+                source_run_id,
+                observed_at,
+                path_id,
+                evidence_refs,
+            });
+            merged_results.push(row);
+        }
+        copy.results = merged_results;
+        copy.source_ledger = ledger;
+        Some(copy)
+    }
+
+    /// beta3 G2：将通过 `reports::validate_imported_report` 校验的报告回读到状态机；
+    /// 若存在同 `run_id` 的历史记录，自动并列隔离，绝不覆盖已有运行。
+    pub fn import_validated_report(&mut self, report: Report) -> String {
+        let storage_key = if !self.runs.contains_key(&report.run_id) {
+            report.run_id.clone()
+        } else {
+            let mut seq = 2usize;
+            loop {
+                let candidate = format!("{}#import-{seq}", report.run_id);
+                if !self.runs.contains_key(&candidate) {
+                    break candidate;
+                }
+                seq += 1;
+            }
+        };
+        let run = RunView::from_imported_report(report);
+        self.run_order.push(storage_key.clone());
+        self.runs.insert(storage_key.clone(), run);
+        self.active_run_id = Some(storage_key.clone());
+        storage_key
     }
 }
 

@@ -104,11 +104,28 @@ pub fn sanitize_report(mut report: Report) -> Report {
             }
         }
     }
+    for entry in &mut report.source_ledger {
+        if entry
+            .path_id
+            .as_deref()
+            .is_some_and(|p| p.contains("http://") || p.contains("https://"))
+        {
+            entry.path_id = None;
+        }
+    }
     report
 }
 
-/// beta2 D4：校验外部导入的报告 JSON（版本、大小、时间戳与结构），并剥离不可信的预置处置计划。
-/// 调用方在生成/导出 Guard 规则前必须使用本机可信目录与当前日期重新计算闭包。
+/// 按目标 ID 读取来源轮次标签；旧报告缺少来源记录时优雅降级为本地化的「原始轮次未记录」。
+pub fn source_run_label(report: &Report, target_id: &str, locale: Locale) -> String {
+    match report.source_entry_for(target_id) {
+        Some(entry) => entry.source_run_id.clone(),
+        None => translate(locale, "report.source.unrecorded", &[]),
+    }
+}
+
+/// beta2 D4 + beta3 G2：校验外部导入的报告 JSON（版本、大小、时间戳、内部引用一致性与来源表），
+/// 并剥离不可信的预置处置计划。调用方在生成/导出 Guard 规则前必须使用本机可信目录与当前日期重算闭包。
 pub fn validate_imported_report(raw: &str) -> Result<Report, String> {
     if raw.len() > MAX_IMPORTED_REPORT_BYTES {
         return Err(format!(
@@ -142,6 +159,90 @@ pub fn validate_imported_report(raw: &str) -> Result<Report, String> {
             MAX_IMPORTED_REPORT_RESULTS
         ));
     }
+
+    // beta3 G2：核对报告内部关系——拒绝重复目标、悬空证据引用与覆盖集合重叠。
+    let mut seen_targets =
+        std::collections::HashMap::<&str, std::collections::HashSet<&str>>::new();
+    for row in &report.results {
+        if seen_targets.contains_key(row.target.as_str()) {
+            return Err(format!("报告存在重复目标：{}", row.target));
+        }
+        let ev_ids: std::collections::HashSet<&str> =
+            row.evidence.iter().map(|e| e.id.as_str()).collect();
+        for id in row
+            .observed
+            .iter()
+            .chain(row.service_observed.evidence_ids.iter())
+            .chain(row.risk_signal.evidence_ids.iter())
+            .chain(row.conflicts.iter().flat_map(|c| c.evidence_ids.iter()))
+        {
+            if !ev_ids.contains(id.as_str()) {
+                return Err(format!("目标 {} 存在悬空证据引用：{id}", row.target));
+            }
+        }
+        seen_targets.insert(row.target.as_str(), ev_ids);
+    }
+
+    let mut covered_set = std::collections::HashSet::<&str>::new();
+    for item in &report.coverage.covered {
+        if !covered_set.insert(item.target.as_str()) {
+            return Err(format!("覆盖集合已覆盖项存在重复目标：{}", item.target));
+        }
+    }
+    let mut uncovered_set = std::collections::HashSet::<&str>::new();
+    for item in &report.coverage.uncovered {
+        if !uncovered_set.insert(item.target.as_str()) {
+            return Err(format!("覆盖集合未覆盖项存在重复目标：{}", item.target));
+        }
+        if covered_set.contains(item.target.as_str()) {
+            return Err(format!("覆盖集合存在重叠目标：{}", item.target));
+        }
+    }
+    if report.coverage.catalog_size > 0
+        && (!report.coverage.covered.is_empty() || !report.coverage.uncovered.is_empty())
+        && (covered_set.len() + uncovered_set.len()) as u64 != report.coverage.catalog_size
+    {
+        return Err(format!(
+            "覆盖集合并集（{}）与目录大小（{}）不符",
+            covered_set.len() + uncovered_set.len(),
+            report.coverage.catalog_size
+        ));
+    }
+
+    if !report.source_ledger.is_empty() {
+        let mut seen_ledger = std::collections::HashSet::<&str>::new();
+        for entry in &report.source_ledger {
+            if entry.target_id.trim().is_empty() || entry.source_run_id.trim().is_empty() {
+                return Err("来源表缺少有效的 target_id 或 source_run_id".to_string());
+            }
+            if !seen_ledger.insert(entry.target_id.as_str()) {
+                return Err(format!("来源表存在重复目标：{}", entry.target_id));
+            }
+            if time::OffsetDateTime::parse(
+                &entry.observed_at,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .is_err()
+            {
+                return Err(format!(
+                    "来源表目标 {} 的 observed_at 不是合法的 RFC3339 时间格式",
+                    entry.target_id
+                ));
+            }
+            let Some(ev_ids) = seen_targets.get(entry.target_id.as_str()) else {
+                return Err(format!("来源表目标 {} 未在结果中出现", entry.target_id));
+            };
+            for ev_ref in &entry.evidence_refs {
+                if !ev_ids.contains(ev_ref.as_str()) {
+                    return Err(format!(
+                        "来源表目标 {} 存在悬空证据引用：{ev_ref}",
+                        entry.target_id
+                    ));
+                }
+            }
+        }
+    }
+
     // 绝不直接信任外部报告中携带的处置计划，清空后强制由本机可信目录重算。
     report.plans.clear();
     Ok(sanitize_report(report))
@@ -533,6 +634,19 @@ pub fn to_markdown(report: &Report, locale: Locale) -> String {
             report.autonomous_mode.unwrap_or(false)
         ));
     }
+    if report.is_merged_view() {
+        out.push_str(&format!(
+            "- {}\n",
+            translate(
+                locale,
+                "report.merged.banner",
+                &[
+                    &report.current_run_source_count().to_string(),
+                    &report.inherited_source_count().to_string(),
+                ]
+            )
+        ));
+    }
     out.push_str(&format!(
         "- {}\n",
         translate(locale, "report.meta.run", &[&report.run_id])
@@ -714,6 +828,25 @@ pub fn to_markdown(report: &Report, locale: Locale) -> String {
                 .join(" | ")
         ));
     }
+    if report.is_merged_view() {
+        out.push_str(&format!(
+            "\n## {}\n\n| {} | {} | {} | {} |\n|---|---|---|---|\n",
+            translate(locale, "report.section.source_ledger", &[]),
+            translate(locale, "report.source_ledger.col.target", &[]),
+            translate(locale, "report.source_ledger.col.source_run", &[]),
+            translate(locale, "report.source_ledger.col.observed_at", &[]),
+            translate(locale, "report.source_ledger.col.path", &[]),
+        ));
+        for entry in &report.source_ledger {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                md_cell(&entry.target_id),
+                md_cell(&entry.source_run_id),
+                md_cell(&entry.observed_at),
+                md_cell(entry.path_id.as_deref().unwrap_or("")),
+            ));
+        }
+    }
     out
 }
 
@@ -779,6 +912,18 @@ pub fn to_text(report: &Report, locale: Locale) -> String {
             "\norigin={origin} · autonomous_mode={}\n",
             report.autonomous_mode.unwrap_or(false)
         ));
+    }
+    if report.is_merged_view() {
+        out.push('\n');
+        out.push_str(&translate(
+            locale,
+            "report.merged.banner",
+            &[
+                &report.current_run_source_count().to_string(),
+                &report.inherited_source_count().to_string(),
+            ],
+        ));
+        out.push('\n');
     }
     out.push_str("\n\n");
     out.push_str(&translate(locale, "report.meta.run", &[&report.run_id]));
@@ -944,6 +1089,20 @@ pub fn to_text(report: &Report, locale: Locale) -> String {
 
     out.push('\n');
     out.push_str(&destination_text(report, locale));
+    if report.is_merged_view() {
+        out.push('\n');
+        out.push_str(&translate(locale, "report.section.source_ledger", &[]));
+        out.push('\n');
+        for entry in &report.source_ledger {
+            out.push_str(&format!(
+                "  {}  source_run_id={}  observed_at={}  path_id={}\n",
+                flat_cell(&entry.target_id),
+                flat_cell(&entry.source_run_id),
+                flat_cell(&entry.observed_at),
+                flat_cell(entry.path_id.as_deref().unwrap_or("—")),
+            ));
+        }
+    }
     out.push_str(&translate(locale, "report.section.notes", &[]));
     out.push('\n');
     out.push_str(&translate(locale, "report.eligibility_disclaimer", &[]));
@@ -1077,7 +1236,7 @@ footer{{margin-top:40px;color:var(--muted);font-size:12px}}
 </head>
 <body>
 <main>
-<h1>Parallaxe box 报告</h1>{scope}{origin_banner}
+<h1>Parallaxe box 报告</h1>{scope}{origin_banner}{merged_banner}
 <p class="meta">运行 {run_id} · 模式 {mode} · 生成 {generated_at} · 退出码 {exit_code} · 终止 {termination}</p>
 <p class="meta">目录 {catalog} / 选中 {selected} / 已覆盖 {covered} / 未覆盖 {uncovered_count} · 网络请求 {requests}</p>
 <h2>结果</h2>
@@ -1087,7 +1246,7 @@ footer{{margin-top:40px;color:var(--muted);font-size:12px}}
 {rows}
 </tbody>
 </table>
-<h2>服务与连接地址</h2>
+{source_ledger_html}<h2>服务与连接地址</h2>
 <table><thead><tr>{dest_headers}<th>观测到的所属国家/地区</th><th>官方可用性参照</th></tr></thead><tbody>{dest_rows}</tbody></table>
 <h2>本次未覆盖</h2>
 <ul>{uncovered}</ul>
@@ -1146,6 +1305,41 @@ footer{{margin-top:40px;color:var(--muted);font-size:12px}}
                 )
             })
             .unwrap_or_default(),
+        merged_banner = if report.is_merged_view() {
+            format!(
+                "<p class=\"meta\">{}</p>",
+                escape(&translate(
+                    Locale::ZhCn,
+                    "report.merged.banner",
+                    &[
+                        &report.current_run_source_count().to_string(),
+                        &report.inherited_source_count().to_string(),
+                    ]
+                ))
+            )
+        } else {
+            String::new()
+        },
+        source_ledger_html = if report.is_merged_view() {
+            let ledger_rows: String = report
+                .source_ledger
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+                        escape(&entry.target_id),
+                        escape(&entry.source_run_id),
+                        escape(&entry.observed_at),
+                        escape(entry.path_id.as_deref().unwrap_or("—")),
+                    )
+                })
+                .collect();
+            format!(
+                "<h2>逐项来源表</h2>\n<table><thead><tr><th>目标</th><th>来源轮次</th><th>观测时间</th><th>路径</th></tr></thead><tbody>{ledger_rows}</tbody></table>\n"
+            )
+        } else {
+            String::new()
+        },
         run_id = escape(&report.run_id),
         mode = match report.mode {
             Mode::Online => "ONLINE",

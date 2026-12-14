@@ -262,6 +262,7 @@ async fn partial_reprobe_merges_reprobed_subset_preserving_remaining_and_history
             for e in &mut r.evidence {
                 e.observed_at = observed_at.to_string();
             }
+            r.observed = r.evidence.iter().map(|e| e.id.clone()).collect();
             r
         };
 
@@ -422,4 +423,116 @@ async fn partial_reprobe_merges_reprobed_subset_preserving_remaining_and_history
     assert_eq!(r1.ordered_results().len(), 10);
     assert_eq!(r1.result_for("google.svc2").unwrap().state, State::Unknown);
     assert_eq!(r1.result_for("google.svc5").unwrap().state, State::Unknown);
+
+    // 5) beta3 G2：单轮导出省略 source_ledger；合并视图导出逐项溯源且不替代本轮请求数/覆盖率，导出回读可追到原始轮次
+    let single_export = state
+        .build_export_report("run-3", false, false)
+        .expect("single-run export");
+    assert_eq!(single_export.results.len(), 1);
+    assert_eq!(single_export.results[0].target, "google.svc7");
+    assert!(single_export.source_ledger.is_empty());
+    let single_json = parallaxe_core::reports::to_json(&single_export);
+    assert!(
+        !single_json.contains("\"source_ledger\""),
+        "单轮导出 JSON 必须省略 source_ledger"
+    );
+
+    let merged_export = state
+        .build_export_report("run-3", true, false)
+        .expect("merged export");
+    assert_eq!(merged_export.results.len(), 10);
+    assert_eq!(merged_export.source_ledger.len(), 10);
+    // 红线：合并视图不得用历史汇总替代本轮 network_request_count / coverage
+    assert_eq!(merged_export.network_request_count, 1);
+    assert_eq!(merged_export.simulated_request_count, 0);
+    assert_eq!(
+        merged_export.coverage.covered.len(),
+        r3.report.as_ref().unwrap().coverage.covered.len()
+    );
+    assert_eq!(merged_export.current_run_source_count(), 1);
+    assert_eq!(merged_export.inherited_source_count(), 9);
+
+    let merged_json = parallaxe_core::reports::to_json(&merged_export);
+    let validated = parallaxe_core::reports::validate_imported_report(&merged_json)
+        .expect("merged export must pass strict report import validation");
+    let mut readback_state = AppState::default();
+    let imported_key = readback_state.import_validated_report(validated);
+    let imported_run = readback_state
+        .runs
+        .get(&imported_key)
+        .expect("imported merged run");
+    assert_eq!(imported_run.ordered_results().len(), 10);
+    assert_eq!(imported_run.inherited_count(), 9);
+    // Guard 输入红线：current_run_results() 仅返回本轮项，不含历史继承行
+    assert_eq!(imported_run.current_run_results().len(), 1);
+    assert_eq!(imported_run.current_run_results()[0].target, "google.svc7");
+
+    // 两次链式重测（10 -> 重测2 -> 重测1）回读来源校验：
+    // svc7 -> run-3, svc2/svc5 -> run-2, 其余 7 项 -> run-1
+    assert_eq!(
+        imported_run.recorded_source_run_id("google.svc7"),
+        Some("run-3")
+    );
+    assert!(!imported_run.is_inherited_result("google.svc7"));
+    assert_eq!(
+        imported_run
+            .imported_source_ledger
+            .get("google.svc7")
+            .unwrap()
+            .observed_at,
+        "2026-12-04T10:09:00Z"
+    );
+    for tid in ["google.svc2", "google.svc5"] {
+        assert_eq!(imported_run.recorded_source_run_id(tid), Some("run-2"));
+        assert!(imported_run.is_inherited_result(tid));
+        assert_eq!(
+            imported_run
+                .imported_source_ledger
+                .get(tid)
+                .unwrap()
+                .observed_at,
+            "2026-12-04T10:05:00Z"
+        );
+    }
+    for idx in [1, 3, 4, 6, 8, 9, 10] {
+        let tid = format!("google.svc{idx}");
+        assert_eq!(imported_run.recorded_source_run_id(&tid), Some("run-1"));
+        assert!(imported_run.is_inherited_result(&tid));
+        assert_eq!(
+            imported_run
+                .imported_source_ledger
+                .get(&tid)
+                .unwrap()
+                .observed_at,
+            "2026-12-04T10:00:00Z"
+        );
+    }
+
+    // 相同 run_id 再次导入并列隔离，绝不覆盖已有运行
+    let validated_dup = parallaxe_core::reports::validate_imported_report(&merged_json)
+        .expect("re-import same run_id");
+    let isolated_key = readback_state.import_validated_report(validated_dup);
+    assert_ne!(isolated_key, imported_key);
+    assert!(readback_state.runs.contains_key(&imported_key));
+    assert!(readback_state.runs.contains_key(&isolated_key));
+
+    // 6) 缺来源旧报告导入回读优雅降级显示「原始轮次未记录」
+    let legacy_report = state
+        .build_export_report("run-1", false, false)
+        .expect("legacy single-run report");
+    let legacy_json = parallaxe_core::reports::to_json(&legacy_report);
+    assert!(!legacy_json.contains("\"source_ledger\""));
+    let legacy_validated = parallaxe_core::reports::validate_imported_report(&legacy_json)
+        .expect("legacy report accepted");
+    let legacy_key = readback_state.import_validated_report(legacy_validated);
+    let legacy_run = readback_state.runs.get(&legacy_key).expect("legacy run");
+    assert_eq!(legacy_run.recorded_source_run_id("google.svc1"), None);
+    assert_eq!(
+        legacy_run.source_label("google.svc1", parallaxe_core::Locale::ZhCn),
+        "原始轮次未记录"
+    );
+    assert_eq!(
+        legacy_run.source_label("google.svc1", parallaxe_core::Locale::EnUs),
+        "Original run not recorded"
+    );
 }
