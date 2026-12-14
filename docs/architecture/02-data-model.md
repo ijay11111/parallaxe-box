@@ -12,7 +12,7 @@
 | `Result` | `target: TargetId; state: State; reason: string?; confidence: Confidence; source: Source?; path: Path; duration_ms, request_count: u64; evidence: Evidence[]; region_layers: LayerValue[]; observed: EvidenceId[]; conflicts: Conflict[]; agreement: Agreement[]; expectation?: {key,expected,actual:string?,status}; origin?: string; consent_version?: string; imported_at?: time; rule_digest?: string; eligibility_notes?: EligibilityNote[]; transport, service_observed, risk_signal, local_policy: object`。所有引用都在本目标内解析；`elapsed_ms` 如兼容旧输入仅同值，默认输出 `duration_ms`；用户导入的目标或规则产生结果时显式输出 `origin="USER_IMPORTED"`、`consent_version`、`imported_at`、`rule_digest` |
 | `Coverage` | `catalog_size, selected_count: u64; covered: [{target,request_count,http_received:bool}]; uncovered: [{target,selected:bool,reason}]`。目录快照内每个 ID 恰出现一次。首个传输尝试即算覆盖（TLS 失败也算）；仅排队、策略拒绝、未选均未覆盖。fixture 用同一口径描述**模拟**尝试并标记模式；已启动后取消所见事实仍保留 |
 | `GuardPlan` | `plan_id, run_id: string; selected_by: USER; operation: PREVIEW; candidates,affected_domains,affected_services,affected_shared_paths: string[]; impact_closure: [{node,via:node?,role,kind,source_ref}]; reasons: string[]; primary_reason: string?; safe_to_apply,closure_complete: bool; applied: false; rollback,limitations: string[]; effect_scope: LOCAL_TRAFFIC_ONLY; remote_account_impact: NOT_PROVABLE; shared_egress_guarantee: UNPROVEN`。纸面准入与 P0 可执行权限不同；见 [06](06-dependencies.md) |
-| `Report` | `{schema:"parallaxe.report/v1",tool:"parallaxe-box",version:string,generated_at:time,run_id:string,mode:ONLINE或FIXTURE,scope?:"ANDROID_SIMULATED_USER",origin?:string,autonomous_mode?:bool,results:Result[],coverage:Coverage,plans:GuardPlan[],wall_duration_ms:u64,network_request_count:u64,simulated_request_count:u64,termination:string,exit_code:0..3,source_ledger?:[{target_id,source_run_id,observed_at,path_id?,evidence_refs?}]}`。目标按目录顺序稳定输出，事件则按提交顺序。未覆盖项没发请求，不伪造 Result；致命错误的部分报告须显式标失败。单轮报告省略 `source_ledger`；合并视图导出时由 `source_ledger` 逐项标明原始轮次并显式视为历史汇总，绝不用汇总数据替代本轮 `network_request_count`、覆盖率或 Guard 输入 |
+| `Report` | `{schema:"parallaxe.report/v1",tool:"parallaxe-box",version:string,generated_at:time,run_id:string,mode:ONLINE或FIXTURE,scope?:"ANDROID_SIMULATED_USER",origin?:string,autonomous_mode?:bool,results:Result[],coverage:Coverage,plans:GuardPlan[],wall_duration_ms:u64,network_request_count:u64,simulated_request_count:u64,termination:string,exit_code:0..3,transport_ledger?:TransportLedgerEntry[],source_ledger?:[{target_id,source_run_id,observed_at,path_id?,evidence_refs?}]}`。目标按目录顺序稳定输出，事件则按提交顺序。未覆盖项没发请求，不伪造 Result；致命错误的部分报告须显式标失败。单轮报告省略 `source_ledger`；合并视图导出时由 `source_ledger` 逐项标明原始轮次并显式视为历史汇总，绝不用汇总数据替代本轮 `network_request_count`、覆盖率或 Guard 输入 |
 
 `Confidence = HIGH / MEDIUM / LOW / NONE`，针对某一 claim；`Source = OFFICIAL_DOC / DIRECT_ANONYMOUS_OBSERVATION / COMMUNITY_REPORT / LEGACY_CODE / INFERENCE`，是来源而非等级换算。合成 fixture 保留样本模拟的来源类别，但必须标 `fixture=true` 和 `mode=FIXTURE`，不能作为真实观测引用。`LayerValue={layer,value:string?,reason:string?}`；七层固定列出 `EGRESS_NETWORK / SERVICE_POLICY / ACCOUNT / PAYMENTS / PREFERENCE / DEVICE / CLOUD`。私人账号、付款、保存偏好与实际项目配置不采，值 null、原因 `NOT_OBSERVABLE_ANONYMOUSLY`；设备为 `NOT_COLLECTED`。公开版次在 PREFERENCE 标 `PUBLIC_EDITION`，不是该用户的偏好。
 
@@ -30,6 +30,12 @@
 `Conflict={claim,evidence_ids[]}`；`Agreement={bucket,votes:[{value,sample_ids[]}],winner:string?,tie:bool}`。按服务/表面/量纲/路径/地址族分桶；只比较可归因的同类字段，同一响应、复制的同源值不重复投票。不同地区可并列，不强算全 Google 国家；同桶冲突保留全部证据、状态 CONFLICT，平票无赢家；不可观测项不入分母。
 
 **连续缺失 N=3**：`verdict` 以目录 ID、规范 URL、surface、规则 ID/版本、匿名形态、有效路径与地址族作键；先有同键合格命中，才对三个不同运行的可比完整页面计数。重试、挑战、截断、缓存重放、未知路径不递增；新键不继承。前两次 UNKNOWN，第三次 SIGNAL_STALE；合格命中清零，隔离后的规则须人工复核才可再准入。[ADR-004](../../docs/decisions.md) 裁定：只有启动方**显式指定 `--state-dir`** 才启用跨运行 N=3。默认关闭时每次独立计（N=1），即使是同一常驻 agent 也**只报 UNKNOWN + FIELD_MISSING，不报 SIGNAL_STALE**。显式目录的格式、七天过期与隔离见 [05](05-security-boundary.md)；fixture 仅用隔离的虚拟状态目录，不更新线上历史。
+
+## 本轮传输阶段
+
+可选的 `transport_ledger` 只记录本轮的主请求，按目录顺序排列。每个 `owner` 是共享请求组的主目标 ID，跟随目标不重复记账。`dns_lookups` 仅统计客户端显式发起的解析调用，无法代表实际 DNS 数据包数。`exchanges` 的长度为 HTTP 客户端提交数，其中 `headers_ms` 非空的条数为已收到响应头数。各条记录包含地址族、从零开始的跳次、相对批次开始的单调毫秒偏移和 HTTP 状态。未收到响应头时状态和响应时间均为空，是否送达未知。
+
+v1 原有字段继续保留。已完成的传输按原有 `request_count` 记账，中断的主请求按已记录的提交次数恢复，不再凭启动事件补 1。零准入、无阶段数据的旧报告和离线样本均省略此表。历史合并不累加旧表。严格读取端应先更新 Schema，再启用新增字段。
 
 ## 事件：一个运行只有一个终结点
 
@@ -110,6 +116,10 @@
       "enum": ["COMPLETE", "CANCELLED", "GLOBAL_TIMEOUT", "FAILED", "PARTIAL"]
     },
     "exit_code": { "enum": [0, 1, 2, 3] },
+    "transport_ledger": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/transport_ledger_entry" }
+    },
     "source_ledger": {
       "type": "array",
       "items": { "$ref": "#/$defs/source_ledger_entry" }
@@ -136,6 +146,28 @@
     "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
     "time": { "type": "string", "format": "date-time" },
+    "transport_ledger_entry": {
+      "type": "object",
+      "properties": {
+        "owner": { "type": "string", "minLength": 1 },
+        "dns_lookups": { "$ref": "#/$defs/u64" },
+        "exchanges": { "type": "array", "items": { "$ref": "#/$defs/http_exchange" } }
+      },
+      "required": ["owner", "dns_lookups", "exchanges"],
+      "additionalProperties": false
+    },
+    "http_exchange": {
+      "type": "object",
+      "properties": {
+        "family": { "enum": ["AUTO", "V4", "V6", "UNKNOWN"] },
+        "hop": { "$ref": "#/$defs/u32" },
+        "submitted_ms": { "$ref": "#/$defs/u64" },
+        "headers_ms": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "status": { "type": ["integer", "null"], "minimum": 100, "maximum": 999 }
+      },
+      "required": ["family", "hop", "submitted_ms", "headers_ms", "status"],
+      "additionalProperties": false
+    },
     "confidence": { "enum": ["HIGH", "MEDIUM", "LOW", "NONE"] },
     "source": {
       "enum": [

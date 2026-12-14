@@ -65,6 +65,18 @@ pub fn preflight(
     options: &CheckOptions,
     now: time::OffsetDateTime,
 ) -> Result<Preflight, ConfigError> {
+    let grant = registry.active_session_grant_for_run(options.run_id.as_deref(), now);
+    evaluate(registry, options, now, grant.as_ref(), None)
+}
+
+/// Preflight and execution use the same policy. Only the execution caller consumes a grant.
+pub(crate) fn evaluate(
+    registry: &Registry,
+    options: &CheckOptions,
+    now: time::OffsetDateTime,
+    grant_snapshot: Option<&crate::targets::SessionGrant>,
+    synthetic: Option<&std::collections::HashSet<String>>,
+) -> Result<Preflight, ConfigError> {
     let selection: Selection = registry.select(
         options.profile.as_deref(),
         &options.groups,
@@ -76,8 +88,7 @@ pub fn preflight(
     Registry::build_expectation(options.expect.as_deref())?;
     let (path, _) = crate::runtime::path_for(options)?;
     let interface_unsupported = path.bind_status == crate::contracts::BindStatus::Unsupported;
-    let grant_snapshot = registry.active_session_grant_for_run(options.run_id.as_deref(), now);
-    let grant_id = grant_snapshot.as_ref().map(|g| g.grant_id.clone());
+    let grant_id = grant_snapshot.map(|g| g.grant_id.clone());
     let is_full_profile = options.full || options.profile.as_deref() == Some("full");
     let admission_time = crate::state::format_time(now);
 
@@ -96,9 +107,12 @@ pub fn preflight(
                 .get(id)
                 .ok_or_else(|| ConfigError::field("selection", format!("未知目标 {id}")))?;
             let base = registry.admission(target, selection.implicit_default, &admission_time);
-            let admitted = if base.admitted {
-                base
-            } else if let Some(grant) = &grant_snapshot {
+            let admitted = if base.admitted || synthetic.is_some_and(|ids| ids.contains(id)) {
+                crate::targets::Admission {
+                    admitted: true,
+                    ..base
+                }
+            } else if let Some(grant) = grant_snapshot {
                 let sess = registry.check_session_grant_admission(
                     grant,
                     target,

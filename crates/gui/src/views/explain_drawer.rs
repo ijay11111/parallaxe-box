@@ -299,6 +299,31 @@ pub fn render(
                 render_skipped_or_uncovered_body(
                     ui, registry, active_run, target_id, theme, locale, show_tech,
                 );
+                if let Some(run) = active_run {
+                    if let Some(previous) = run.historical_result_for(target_id) {
+                        ui.collapsing(
+                            translate(
+                                locale,
+                                "gui.matrix.history_only",
+                                &[&run.source_label(target_id, locale)],
+                            ),
+                            |ui| {
+                                render_prototype_result_body(
+                                    ui,
+                                    registry,
+                                    state,
+                                    run,
+                                    previous,
+                                    static_explain,
+                                    theme,
+                                    locale,
+                                    show_tech,
+                                    show_ip,
+                                )
+                            },
+                        );
+                    }
+                }
                 if let Some(se) = static_explain.filter(|s| s.target_id == target_id) {
                     ui.add_space(SPACE_3);
                     render_static_explain(ui, se, theme, locale, show_tech);

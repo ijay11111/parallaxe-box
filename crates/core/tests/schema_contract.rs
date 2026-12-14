@@ -374,6 +374,14 @@ fn assert_report_matches_versioned_schema(ctx: &str, report: &Report, schema: &s
             }
         }
     }
+    if let Some(ledger) = val.get("transport_ledger").and_then(|v| v.as_array()) {
+        for entry in ledger {
+            assert_object_matches_schema_node(ctx, entry, &defs["transport_ledger_entry"]);
+            for hop in entry["exchanges"].as_array().unwrap() {
+                assert_object_matches_schema_node(ctx, hop, &defs["http_exchange"]);
+            }
+        }
+    }
     if let Some(ledger) = val.get("source_ledger").and_then(|v| v.as_array()) {
         for (i, entry) in ledger.iter().enumerate() {
             assert_object_matches_schema_node(
@@ -458,10 +466,22 @@ fn versioned_schema_file_matches_doc_and_real_rust_reports() {
         .iter()
         .map(|e| e.id.clone())
         .collect();
+    rich.transport_ledger
+        .push(parallaxe_core::contracts::TransportLedgerEntry {
+            owner: rich.results[0].target.clone(),
+            dns_lookups: 1,
+            exchanges: vec![parallaxe_core::contracts::HttpExchange {
+                family: parallaxe_core::AttemptFamily::Auto,
+                hop: 0,
+                submitted_ms: 0,
+                headers_ms: Some(20),
+                status: Some(302),
+            }],
+        });
     rich.source_ledger
         .push(parallaxe_core::contracts::SourceLedgerEntry {
             target_id: rich.results[0].target.clone(),
-            source_run_id: "run-origin-1".to_string(),
+            source_run_id: rich.run_id.clone(),
             observed_at: "2026-12-14T11:50:00Z".to_string(),
             path_id: Some(rich.results[0].path.path_id.clone()),
             evidence_refs: ev_refs,

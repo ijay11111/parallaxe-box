@@ -368,6 +368,14 @@ async fn b5_schedule_same_host_monotonic_and_tcp_concurrency_cap() {
 
 struct StaggeredTransport;
 impl Transport for StaggeredTransport {
+    fn fetch_tracked<'a>(
+        &'a self,
+        req: FetchRequest,
+        progress: &'a probe::TransportProgress,
+    ) -> BoxFuture<'a, FetchOutcome> {
+        progress.submitted(req.family, 0);
+        self.fetch(req)
+    }
     fn allows_synthetic_admission(&self) -> bool {
         true
     }

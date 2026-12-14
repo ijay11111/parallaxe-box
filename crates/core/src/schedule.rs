@@ -134,6 +134,9 @@ pub struct NetworkRiskPreview {
     pub admitted_count: usize,
     pub skipped_count: usize,
     pub logical_probes: usize,
+    /// Distinct requests whose earliest slot is at or beyond the run deadline.
+    #[serde(default)]
+    pub unstartable_probes: usize,
     pub node_count: usize,
     pub tcp_http_targets: usize,
     pub udp_quic_targets: usize,
@@ -232,6 +235,7 @@ pub fn risk_preview(
         admitted_count: planned.len(),
         skipped_count: 0,
         logical_probes: planned.len(),
+        unstartable_probes: 0,
         node_count: 0,
         tcp_http_targets,
         udp_quic_targets,

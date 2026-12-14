@@ -1192,16 +1192,12 @@ pub fn render(
 
     // ── 优化1 HTML 原型风格：顶部 4 卡可点击状态筛选条（本次选中 / 需关注 / 通过 / 待测／跳过）──
     if let Some(run) = state.active_run() {
-        let all_results = run.ordered_results();
-        let skipped_only_count = run
-            .effective_skipped()
-            .into_iter()
-            .filter(|s| run.result_for(&s.target).is_none())
-            .count();
-        let total_run_items = all_results.len() + skipped_only_count;
+        // Cards summarize only this run. The matrix below also shows tagged history.
+        let all_results = run.current_run_results();
+        let total_run_items = run.selected_ids.len().max(all_results.len());
         let attention_count = all_results.iter().filter(|r| r.state != State::Ok).count();
-        let ok_count = all_results.iter().filter(|r| r.state == State::Ok).count();
-        let idle_count = skipped_only_count + run.in_progress_targets.len();
+        let ok_count = all_results.len() - attention_count;
+        let idle_count = total_run_items.saturating_sub(all_results.len());
 
         let stat_cards = [
             (

@@ -327,6 +327,110 @@ async fn partial_reprobe_merges_reprobed_subset_preserving_remaining_and_history
     ));
     assert_eq!(state.active_run().unwrap().ordered_results().len(), 10);
 
+    // G3: a new selection with one denied item keeps A's OK only as evidence.
+    let mut skipped = state.clone();
+    let pair = vec![targets10[0].clone(), targets10[2].clone()];
+    let (a, b) = (&pair[0], &pair[1]);
+    skipped.register_reprobe_lineage("B".into(), "run-1".into(), pair.clone());
+    skipped.apply(&ev(
+        "B",
+        1,
+        EventName::RunStarted,
+        serde_json::json!({"selected_ids":pair}),
+    ));
+    skipped.apply(&ev(
+        "B",
+        2,
+        EventName::PreflightReady,
+        serde_json::json!({"admitted_ids":[a],"skipped":[{"target":b,"reason":"NO_ADMISSION"}]}),
+    ));
+    let mut partial = make_report(
+        "B",
+        vec![make_record(
+            a,
+            State::Ok,
+            Some("JP"),
+            "2026-12-04T10:05:00Z",
+        )],
+        1,
+    );
+    partial.coverage = parallaxe_core::Coverage::empty(2);
+    partial.coverage.selected_count = 2;
+    partial.coverage.uncovered.push(parallaxe_core::Uncovered {
+        target: b.clone(),
+        selected: true,
+        reason: "NO_ADMISSION".into(),
+    });
+    partial
+        .coverage
+        .covered
+        .push(parallaxe_core::verdict::covered(&partial.results[0], true));
+    skipped.apply(&ev(
+        "B",
+        3,
+        EventName::RunFinished,
+        serde_json::json!({"report":partial}),
+    ));
+    let assert_partial = |r: &parallaxe_gui::state::RunView| {
+        assert_eq!(r.selected_ids.len(), 2);
+        assert_eq!(r.admitted_ids.as_slice(), std::slice::from_ref(a));
+        assert_eq!(r.state_counts().ok, 1);
+        assert_eq!(r.current_run_results().len(), 1);
+        assert_eq!(r.effective_skipped()[0].reason, "NO_ADMISSION");
+        assert!(r.result_for(b).is_none());
+        assert_eq!(r.historical_result_for(b).unwrap().state, State::Ok);
+        assert_eq!(r.source_run_id_for(b), "run-1");
+        assert_eq!(r.ordered_results().len() + r.effective_skipped().len(), 10);
+        assert_eq!(r.request_counts(), (1, 0));
+    };
+    assert_partial(&skipped.runs["B"]);
+    assert_eq!(
+        skipped
+            .build_export_report("B", false, false)
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+    let history = skipped.build_export_report("B", true, false).unwrap();
+    assert_eq!(history.results.len(), 10);
+    let imported = parallaxe_core::reports::validate_imported_report(
+        &serde_json::to_string(&history).unwrap(),
+    )
+    .unwrap();
+    assert_partial(&parallaxe_gui::state::RunView::from_imported_report(
+        imported,
+    ));
+    skipped.register_reprobe_lineage("C".into(), "B".into(), vec![b.clone()]);
+    skipped.apply(&ev(
+        "C",
+        1,
+        EventName::RunStarted,
+        serde_json::json!({"selected_ids":[b]}),
+    ));
+    let last = make_report(
+        "C",
+        vec![make_record(
+            b,
+            State::Ok,
+            Some("JP"),
+            "2026-12-04T10:06:00Z",
+        )],
+        1,
+    );
+    skipped.apply(&ev(
+        "C",
+        2,
+        EventName::RunFinished,
+        serde_json::json!({"report":last}),
+    ));
+    let last = &skipped.runs["C"];
+    assert_eq!(last.ordered_results().len(), 10);
+    assert_eq!(last.source_run_id_for(a), "B");
+    assert_eq!(last.source_run_id_for(b), "C");
+    assert_eq!(last.source_run_id_for(&targets10[3]), "run-1");
+    assert_eq!(skipped.runs["run-1"].ordered_results().len(), 10);
+
     // 2) 重测其中 2 项（svc2、svc5），登记局部重测继承关系
     let reprobe2 = vec!["google.svc2".to_string(), "google.svc5".to_string()];
     state.register_reprobe_lineage("run-2".to_string(), "run-1".to_string(), reprobe2.clone());

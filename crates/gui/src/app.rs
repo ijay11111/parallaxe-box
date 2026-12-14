@@ -1351,6 +1351,7 @@ impl ParallaxeGuiApp {
                 reprobe_from,
             });
         } else {
+            options.confirmed_manifest = Some(std::sync::Arc::new(pf.manifest));
             if let (Some(new_run_id), Some(parent_id)) = (options.run_id.clone(), reprobe_from) {
                 self.state
                     .register_reprobe_lineage(new_run_id, parent_id, options.targets.clone());
@@ -1704,6 +1705,9 @@ impl ParallaxeGuiApp {
                         }
                         // Preserve implicit-default/full-profile admission semantics in the worker.
                         modal.options.confirm_budget |= modal.budget_confirmed_checkbox;
+                        modal.manifest.budget_confirmed = modal.options.confirm_budget;
+                        modal.options.confirmed_manifest =
+                            Some(std::sync::Arc::new(modal.manifest));
                         if let (Some(new_run_id), Some(parent_id)) =
                             (modal.options.run_id.clone(), modal.reprobe_from)
                         {
@@ -1937,8 +1941,9 @@ impl ParallaxeGuiApp {
                 UiAction::OpenPlan(id) => {
                     let run = self.state.active_run();
                     let host = self.registry.get(&id).map(|t| t.host()).unwrap_or_default();
-                    let is_healthy_or_untested =
-                        !run.and_then(|r| r.result_for(&id)).is_some_and(|rec| {
+                    let is_healthy_or_untested = !run
+                        .and_then(|r| r.fresh_result_for(&id))
+                        .is_some_and(|rec| {
                             matches!(
                                 rec.state,
                                 parallaxe_core::contracts::State::Restricted
@@ -1946,7 +1951,7 @@ impl ParallaxeGuiApp {
                             )
                         });
                     if self.registry.get(&id).is_some()
-                        || run.is_some_and(|r| r.result_for(&id).is_some())
+                        || run.is_some_and(|r| r.fresh_result_for(&id).is_some())
                     {
                         self.draft = Some(PlanDraft::for_service(
                             &id,
@@ -3577,7 +3582,7 @@ impl ParallaxeGuiApp {
             ActiveTab::Guard => {
                 if let Some(draft) = self.draft.as_mut() {
                     let run = self.state.active_run();
-                    let rec = run.and_then(|rv| rv.result_for(&draft.target));
+                    let rec = run.and_then(|rv| rv.fresh_result_for(&draft.target));
                     draft.render(ui, p, run, rec);
                     if draft.closed {
                         self.draft = None;

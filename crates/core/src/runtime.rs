@@ -72,6 +72,8 @@ pub struct CheckOptions {
     /// 跳过在线准入并产出同结构零网络报告，而非报「缺少传输端口」。
     pub offline_only: bool,
     pub run_id: Option<String>,
+    /// Frozen scope from a caller that already confirmed or prepared the network path.
+    pub confirmed_manifest: Option<Arc<crate::RunManifest>>,
 }
 
 /// 一次运行的结果。
@@ -272,6 +274,33 @@ pub(crate) fn effective_budget(
 /// 新建连接安全预算：超过即要求显式二次确认（受控全量模式）。
 pub const SAFE_NEW_CONNECTION_BUDGET: usize = 30;
 
+fn request_for(
+    target: &Target,
+    requested_family: AttemptFamily,
+    protocol: crate::forensics::ProbeProtocol,
+    budget: &crate::Budget,
+) -> FetchRequest {
+    FetchRequest {
+        target_id: target.raw.id.clone(),
+        url: target.raw.url.clone(),
+        host: target.host(),
+        method: target.defaults.method.clone(),
+        family: requested_family,
+        protocol,
+        timeout_ms: budget
+            .request_timeout_ms
+            .min(crate::targets::HARD_LIMITS.max_request_timeout_ms),
+        max_body_bytes: target
+            .defaults
+            .max_body_bytes
+            .min(budget.max_body_bytes)
+            .min(crate::targets::HARD_LIMITS.max_body_bytes),
+        max_redirects: target
+            .max_redirects()
+            .min(crate::targets::HARD_LIMITS.max_redirects),
+    }
+}
+
 /// 运行前风险预览（零发包）：目标/节点/协议分布、预计连接/会话、并发与耗时。
 pub fn network_plan(
     registry: &Registry,
@@ -296,19 +325,8 @@ pub fn network_plan(
             protocol: crate::forensics::ProbeProtocol::TcpHttp,
         })
         .collect();
-    let admitted_planned: Vec<crate::schedule::PlannedTarget> = preflight
-        .manifest
-        .admitted_ids
-        .iter()
-        .filter_map(|id| registry.get(id))
-        .map(|target| crate::schedule::PlannedTarget {
-            target_id: target.raw.id.clone(),
-            host: target.host(),
-            protocol: crate::forensics::ProbeProtocol::TcpHttp,
-        })
-        .collect();
-    // beta2 B4：按与执行端一致的去重键计算获准逻辑探测数与预计新连接上限。
-    let mut dedupe_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut dedupe_keys = HashSet::new();
+    let mut owners = Vec::new();
     let requested_family = if options.ipv4 {
         AttemptFamily::V4
     } else {
@@ -316,29 +334,18 @@ pub fn network_plan(
     };
     for id in &preflight.manifest.admitted_ids {
         if let Some(target) = registry.get(id) {
-            let req = FetchRequest {
-                target_id: target.raw.id.clone(),
-                url: target.raw.url.clone(),
-                host: target.host(),
-                method: target.defaults.method.clone(),
-                family: requested_family,
-                protocol: crate::forensics::ProbeProtocol::TcpHttp,
-                timeout_ms: budget
-                    .request_timeout_ms
-                    .min(crate::targets::HARD_LIMITS.max_request_timeout_ms),
-                max_body_bytes: target
-                    .defaults
-                    .max_body_bytes
-                    .min(budget.max_body_bytes)
-                    .min(crate::targets::HARD_LIMITS.max_body_bytes),
-                max_redirects: target
-                    .max_redirects()
-                    .min(crate::targets::HARD_LIMITS.max_redirects),
-            };
-            dedupe_keys.insert(req.dedupe_key());
+            let req = request_for(
+                target,
+                requested_family,
+                crate::forensics::ProbeProtocol::TcpHttp,
+                &budget,
+            );
+            if dedupe_keys.insert(req.dedupe_key()) {
+                owners.push(req);
+            }
         }
     }
-    let logical_probes = dedupe_keys.len();
+    let logical_probes = owners.len();
     let mut preview = crate::schedule::risk_preview(
         selection.profile.as_deref(),
         if options.proxy.is_some() || options.interface.is_some() {
@@ -356,8 +363,18 @@ pub fn network_plan(
     preview.logical_probes = logical_probes;
     preview.estimated_new_connections = logical_probes;
     preview.requires_confirmation = preflight.requires_confirmation;
-    preview.estimated_admitted_wall_ms =
-        crate::schedule::estimate_wall_ms(&admitted_planned, &budget);
+    let slots = crate::schedule::plan_slots(&owners, &budget);
+    preview.estimated_admitted_wall_ms = slots
+        .iter()
+        .map(|s| s.offset_ms + owners[s.index].timeout_ms)
+        .max()
+        .unwrap_or(0);
+    if budget.run_timeout_ms > 0 {
+        preview.unstartable_probes = slots
+            .iter()
+            .filter(|s| s.offset_ms >= budget.run_timeout_ms)
+            .count();
+    }
     Ok(preview)
 }
 
@@ -371,8 +388,7 @@ pub async fn prepare_network(
 ) -> Result<crate::proxy::NetworkPrep, ConfigError> {
     // beta2 A2：先本地预检，只准备「已获准」目标的主机。
     // 零准入时 prepared_hosts 为空，proxy::prepare 不接触任何目标端点。
-    let now = time::OffsetDateTime::now_utc();
-    let preflight = crate::manifest::preflight(registry, options, now)?;
+    let preflight = preflight_gate(registry, options)?;
     prepare_network_for(&preflight.manifest, options).await
 }
 
@@ -382,6 +398,10 @@ pub async fn prepare_network_for(
     manifest: &crate::RunManifest,
     options: &CheckOptions,
 ) -> Result<crate::proxy::NetworkPrep, ConfigError> {
+    verify_scope(options, manifest)?;
+    if manifest.admission_count > SAFE_NEW_CONNECTION_BUDGET && !manifest.budget_confirmed {
+        return Err(ConfigError::field("budget", "本次运行需要重新确认预算"));
+    }
     let hosts = crate::manifest::admitted_hosts(manifest);
     if hosts.is_empty() && manifest.prepared_urls.is_empty() {
         // beta2 A2：零获准目标时完全跳过 prepare——包括 Auto 的候选端口探测、
@@ -414,6 +434,20 @@ pub async fn prepare_network_for(
     }
 }
 
+fn verify_scope(options: &CheckOptions, actual: &crate::RunManifest) -> Result<(), ConfigError> {
+    if options
+        .confirmed_manifest
+        .as_deref()
+        .is_some_and(|expected| expected != actual)
+    {
+        return Err(ConfigError::field(
+            "preflight",
+            "运行范围、规则、预算或一次性许可已变化，请重新预检",
+        ));
+    }
+    Ok(())
+}
+
 /// beta2 A1/A2 预检门禁：纯本地判定准入与预算，不发任何网络请求。
 /// CLI/GUI 必须在 prepare_network 之前调用；只阻断「超预算未确认」。
 ///
@@ -425,6 +459,7 @@ pub fn preflight_gate(
 ) -> Result<crate::Preflight, ConfigError> {
     let now = time::OffsetDateTime::now_utc();
     let preflight = crate::manifest::preflight(registry, options, now)?;
+    verify_scope(options, &preflight.manifest)?;
     if preflight.requires_confirmation {
         return Err(ConfigError::field(
             "budget",
@@ -639,14 +674,11 @@ pub async fn run_check_streaming(
         );
     }
 
-    let selection = registry.select(
-        options.profile.as_deref(),
-        &options.groups,
-        &options.targets,
-        options.full,
-    )?;
-    let budget = effective_budget(selection.budget, options)?;
-
+    // Validate the frozen scope before consuming anything, then recheck with the grant
+    // actually removed from the registry. A concurrent revoke cannot widen admission.
+    if options.confirmed_manifest.is_some() {
+        preflight_gate(registry, options)?;
+    }
     let (path, path_diagnostic) = path_for(options)?;
     let expectation = Registry::build_expectation(options.expect.as_deref())?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -665,89 +697,37 @@ pub async fn run_check_streaming(
         Box::new(NullStore::default())
     };
 
-    let selected: HashSet<String> = selection.ids.iter().cloned().collect();
-    let selected_ids: Vec<String> = selection.ids.clone();
-    let mut log = EventLog::with_sink(&run_id, false, now, event_tx);
-    // beta2 C3：RunStarted 推迟到准入与预算门槛都通过之后。
-    // 未受理的配置错误（超预算等）不再留下「运行中却无终态」的事件流。
-
-    let mut admitted_ids = Vec::new();
-    let mut skipped: Vec<(String, String)> = Vec::new();
-    let mut reasons: HashMap<String, String> = HashMap::new();
-    let admission_time = crate::state::format_time(now);
-    // F3 + beta2 A4：按 run_id 与有效期原子取出一次性会话许可（消费即失效，绝不滞留至下次运行）。
-    let one_time_session_grant = registry.take_session_grant_for_run(&run_id, now);
-    let is_full_profile = options.full || options.profile.as_deref() == Some("full");
-    for id in &selected_ids {
-        let target = registry
-            .get(id)
-            .ok_or_else(|| ConfigError::field("selection", format!("未知目标 {id}")))?;
-        let admission = if admitted_override
-            .as_ref()
-            .is_some_and(|ids| ids.contains(id))
-        {
-            crate::targets::Admission {
-                admitted: true,
-                status: "ADMITTED",
-                reason: None,
-            }
-        } else {
-            let base_adm = registry.admission(target, selection.implicit_default, &admission_time);
-            if base_adm.admitted {
-                base_adm
-            } else if let Some(grant) = &one_time_session_grant {
-                let sess_adm = registry.check_session_grant_admission(
-                    grant,
-                    target,
-                    selection.implicit_default,
-                    is_full_profile,
-                );
-                if sess_adm.admitted {
-                    sess_adm
-                } else {
-                    base_adm
-                }
-            } else {
-                base_adm
-            }
-        };
-        if admission.admitted {
-            if options.offline_only {
-                let reason_text = reason::AGENT_OFFLINE_ONLY.to_string();
-                skipped.push((id.clone(), reason_text.clone()));
-                reasons.insert(id.clone(), reason_text);
-            } else {
-                admitted_ids.push(id.clone());
-            }
-        } else {
-            let reason_text = admission.reason.unwrap_or(reason::NO_ADMISSION).to_string();
-            skipped.push((id.clone(), reason_text.clone()));
-            reasons.insert(id.clone(), reason_text);
-        }
-    }
-    // 接口绑定不可验证时：报告 UNSUPPORTED，不静默直连。
-    let interface_unsupported = path.bind_status == BindStatus::Unsupported;
-    if !interface_unsupported
-        && admitted_ids.len() > SAFE_NEW_CONNECTION_BUDGET
-        && !options.confirm_budget
-    {
+    let admission_now = OffsetDateTime::now_utc();
+    let grant = registry.take_session_grant_for_run(&run_id, admission_now);
+    let preflight = crate::manifest::evaluate(
+        registry,
+        options,
+        admission_now,
+        grant.as_ref(),
+        admitted_override.as_ref(),
+    )?;
+    verify_scope(options, &preflight.manifest)?;
+    if preflight.requires_confirmation {
         return Err(ConfigError::field(
             "budget",
             format!(
-                "本次将新建 {} 个连接，超过安全预算 {}；请先 --plan 预览并加 --confirm-budget 显式确认",
-                admitted_ids.len(),
-                SAFE_NEW_CONNECTION_BUDGET
-            ),
+            "本次将新建 {} 个连接，超过安全预算 {}；请先 --plan 预览并加 --confirm-budget 显式确认",
+            preflight.manifest.admission_count, SAFE_NEW_CONNECTION_BUDGET
+        ),
         ));
     }
-    if interface_unsupported {
-        admitted_ids.clear();
-        skipped.clear();
-        for id in &selected_ids {
-            skipped.push((id.clone(), reason::UNSUPPORTED_CAPABILITY.to_string()));
-            reasons.insert(id.clone(), reason::UNSUPPORTED_CAPABILITY.to_string());
-        }
-    }
+    let crate::RunManifest {
+        selected_ids,
+        admitted_ids,
+        skipped,
+        budget,
+        profile,
+        ..
+    } = preflight.manifest;
+    let selected: HashSet<String> = selected_ids.iter().cloned().collect();
+    let mut reasons: HashMap<String, String> = skipped.iter().cloned().collect();
+    let mut log = EventLog::with_sink(&run_id, false, now, event_tx);
+    let interface_unsupported = path.bind_status == BindStatus::Unsupported;
     // beta2 C3：缺少传输端口必须在 RunStarted 之前拒绝，避免发出无终态事件流。
     if !interface_unsupported && !admitted_ids.is_empty() && transport.is_none() {
         return Err(ConfigError::field("check", "缺少传输端口"));
@@ -755,7 +735,7 @@ pub async fn run_check_streaming(
     // beta2 C3：到这一步运行已被受理（准入、预算与传输端口均通过），才发 RunStarted。
     log.run_started(
         "ONLINE",
-        selection.profile.as_deref(),
+        profile.as_deref(),
         "parallaxe.assets/v1",
         &selected_ids,
     );
@@ -802,25 +782,7 @@ pub async fn run_check_streaming(
             let target = registry
                 .get(id)
                 .ok_or_else(|| ConfigError::field("check", "准入目录不一致"))?;
-            let request = FetchRequest {
-                target_id: target.raw.id.clone(),
-                url: target.raw.url.clone(),
-                host: target.host(),
-                method: target.defaults.method.clone(),
-                family: requested_family,
-                protocol: transport.binding(id).0,
-                timeout_ms: budget
-                    .request_timeout_ms
-                    .min(crate::targets::HARD_LIMITS.max_request_timeout_ms),
-                max_body_bytes: target
-                    .defaults
-                    .max_body_bytes
-                    .min(budget.max_body_bytes)
-                    .min(crate::targets::HARD_LIMITS.max_body_bytes),
-                max_redirects: target
-                    .max_redirects()
-                    .min(crate::targets::HARD_LIMITS.max_redirects),
-            };
+            let request = request_for(target, requested_family, transport.binding(id).0, &budget);
             requests.push(request);
         }
         let cancel_requested = *cancel_rx.borrow();
@@ -944,6 +906,7 @@ pub async fn run_check_streaming(
             );
         }
 
+        report.transport_ledger = batch.transport_ledger;
         let timed_out = batch.timed_out;
         let stopped_for_http = batch.stopped_for_http;
         if cancel_requested || *cancel_rx.borrow() {
@@ -976,11 +939,12 @@ pub async fn run_check_streaming(
                 missing_reason,
                 missing_reason,
             );
-            // beta2 C4：在途被取消/超时的 owner 请求保留真实已发计数，不低估物理动作。
-            if batch.aborted_owner_targets.contains(id) {
-                result.request_count = 1;
+            // Interrupted owners retain the exact submissions, including a pending hop.
+            // A queued target, a DNS lookup and a follower each contribute zero.
+            if let Some(entry) = report.transport_ledger.iter().find(|e| e.owner == *id) {
+                result.request_count = entry.submissions();
                 if network {
-                    network_request_count += 1;
+                    network_request_count += result.request_count;
                 }
             }
             result.expectation = expectation

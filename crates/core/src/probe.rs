@@ -6,15 +6,14 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch, Semaphore};
 
 use tokio::time::Instant;
 
-use crate::contracts::{Attempt, AttemptFamily, RedirectHop};
+use crate::contracts::{Attempt, AttemptFamily, HttpExchange, RedirectHop, TransportLedgerEntry};
 use crate::forensics::{detect_local_qos, ObservationPoint, ProbeProtocol};
 use crate::targets::{Budget, HARD_LIMITS};
 
@@ -133,6 +132,47 @@ impl FetchOutcome {
     }
 }
 
+/// Lives outside the fetch future so dropping it cannot erase partial progress.
+/// No URL, address, body or credentials are retained.
+pub struct TransportProgress {
+    start: Instant,
+    entry: Mutex<TransportLedgerEntry>,
+}
+
+impl TransportProgress {
+    fn new(owner: String, start: Instant) -> Self {
+        Self {
+            start,
+            entry: Mutex::new(TransportLedgerEntry {
+                owner,
+                dns_lookups: 0,
+                exchanges: Vec::new(),
+            }),
+        }
+    }
+
+    pub fn resolving(&self) {
+        self.entry.lock().unwrap().dns_lookups += 1;
+    }
+
+    pub fn submitted(&self, family: AttemptFamily, hop: u32) {
+        self.entry.lock().unwrap().exchanges.push(HttpExchange {
+            family,
+            hop,
+            submitted_ms: self.start.elapsed().as_millis() as u64,
+            headers_ms: None,
+            status: None,
+        });
+    }
+
+    pub fn headers(&self, status: u16) {
+        if let Some(exchange) = self.entry.lock().unwrap().exchanges.last_mut() {
+            exchange.headers_ms = Some(self.start.elapsed().as_millis() as u64);
+            exchange.status = Some(status);
+        }
+    }
+}
+
 /// 传输端口：在线实现与离线实现分离。
 pub trait Transport: Send + Sync {
     /// 仅无网络能力的测试替身可显式启用合成准入；真实传输保持默认拒绝。
@@ -145,6 +185,15 @@ pub trait Transport: Send + Sync {
     }
     /// 执行一次逻辑探测；实现方必须自行保证不跟跳、上限读取与空 Cookie。
     fn fetch<'a>(&'a self, request: FetchRequest) -> BoxFuture<'a, FetchOutcome>;
+
+    /// Legacy transports expose final counts only. Never infer a submission from a start.
+    fn fetch_tracked<'a>(
+        &'a self,
+        request: FetchRequest,
+        _progress: &'a TransportProgress,
+    ) -> BoxFuture<'a, FetchOutcome> {
+        self.fetch(request)
+    }
 }
 
 /// 匿名 HTTP 传输（reqwest + rustls；无 cookie store）。
@@ -288,6 +337,7 @@ impl HttpTransport {
         family: AttemptFamily,
         fallback: bool,
         deadline: Instant,
+        progress: &TransportProgress,
     ) -> FetchOutcome {
         let started = Instant::now();
         let fail = |kind, stage: &'static str| {
@@ -330,6 +380,7 @@ impl HttpTransport {
             let Some(port) = url.port_or_known_default() else {
                 return fail(TransportErrorKind::Other, "POLICY");
             };
+            progress.resolving();
             match tokio::time::timeout_at(
                 deadline,
                 tokio::net::lookup_host((request.host.as_str(), port)),
@@ -422,6 +473,7 @@ impl HttpTransport {
                         stage: "HTTP",
                     });
                 }
+                progress.submitted(family, hop);
                 let mut response = client
                     .get(&current_url)
                     .timeout(remaining)
@@ -444,6 +496,7 @@ impl HttpTransport {
                 }
                 request_count += 1;
                 let status = response.status().as_u16();
+                progress.headers(status);
                 let location = response
                     .headers()
                     .get(reqwest::header::LOCATION)
@@ -526,6 +579,7 @@ impl HttpTransport {
                                         let mut dns_ok = true;
                                         if route.is_none() && next_host != current_host {
                                             if let Some(port) = joined.port_or_known_default() {
+                                                progress.resolving();
                                                 match tokio::time::timeout_at(
                                                     deadline,
                                                     tokio::net::lookup_host((
@@ -639,6 +693,17 @@ impl Transport for HttpTransport {
 
     fn fetch<'a>(&'a self, request: FetchRequest) -> BoxFuture<'a, FetchOutcome> {
         Box::pin(async move {
+            let progress = TransportProgress::new(request.target_id.clone(), Instant::now());
+            self.fetch_tracked(request, &progress).await
+        })
+    }
+
+    fn fetch_tracked<'a>(
+        &'a self,
+        request: FetchRequest,
+        progress: &'a TransportProgress,
+    ) -> BoxFuture<'a, FetchOutcome> {
+        Box::pin(async move {
             // 跳转目标按声明的跳数追加预算：每跳额外一个单请求超时，避免首跳
             // 慢（如直连 302 卡 10s）吃光预算导致后续跳无法进行。上限受 HARD_LIMITS 约束。
             let base_timeout = request.timeout_ms.min(HARD_LIMITS.max_request_timeout_ms);
@@ -661,7 +726,7 @@ impl Transport for HttpTransport {
                 deadline
             };
             let primary = self
-                .attempt(&request, request.family, false, primary_deadline)
+                .attempt(&request, request.family, false, primary_deadline, progress)
                 .await;
             // 无法证明代理后端地址族；TLS/策略拒绝等也不作为改族重试理由。
             let failed = primary.error.as_ref().is_some_and(|error| {
@@ -678,7 +743,7 @@ impl Transport for HttpTransport {
                 && deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(50);
             if can_retry {
                 let mut fallback = self
-                    .attempt(&request, AttemptFamily::V4, true, deadline)
+                    .attempt(&request, AttemptFamily::V4, true, deadline, progress)
                     .await;
                 let mut attempts = primary.attempts;
                 attempts.append(&mut fallback.attempts);
@@ -784,8 +849,7 @@ pub(crate) struct BatchOutcome {
     pub timed_out: bool,
     /// 任一请求返回 HTTP 403/429 后，批次立即停止启动新请求。
     pub stopped_for_http: bool,
-    /// beta2 C4：已真正开始执行但因取消/超时/停发在途中中止的 owner 目标集合（计入已发请求数）。
-    pub aborted_owner_targets: std::collections::HashSet<String>,
+    pub transport_ledger: Vec<TransportLedgerEntry>,
 }
 
 /// 并发执行一组已准入请求；全局 ≤6、单主机 ≤2（受 profile 进一步收紧）。
@@ -844,7 +908,6 @@ pub(crate) async fn run_batch_checked(
     };
     let deadline = Instant::now() + run_budget;
     let start = Instant::now();
-    let slots = crate::schedule::plan_slots(&requests, &budget);
     let global = Arc::new(Semaphore::new(global_limit as usize));
     let tcp_slot = Arc::new(Semaphore::new(tcp_limit as usize));
     let udp_slot = Arc::new(Semaphore::new(
@@ -856,13 +919,10 @@ pub(crate) async fn run_batch_checked(
     let mut hosts = HashMap::new();
     let mut order = Vec::new();
     let mut seen = HashMap::new();
-    let mut owner_requests: Vec<(usize, FetchRequest, u64, Option<String>)> = Vec::new();
+    let mut owner_requests = Vec::new();
+    let mut airports = Vec::new();
     let mut group_members: HashMap<usize, Vec<(String, bool)>> = HashMap::new();
-    for (position, request) in requests.into_iter().enumerate() {
-        let offset_ms = slots
-            .get(position)
-            .map(|slot| slot.offset_ms)
-            .unwrap_or_default();
+    for request in requests {
         let (_, airport) = transport.binding(&request.target_id);
         let key = (request.dedupe_key(), airport.clone());
         let next = seen.len();
@@ -874,13 +934,18 @@ pub(crate) async fn run_batch_checked(
             .or_default()
             .push((request.target_id.clone(), owner));
         if owner {
-            owner_requests.push((index, request, offset_ms, airport));
+            owner_requests.push(request);
+            airports.push(airport);
         }
     }
 
     let mut tasks = tokio::task::JoinSet::new();
-    let mut started_flags: HashMap<usize, Arc<AtomicBool>> = HashMap::new();
-    for (index, request, offset_ms, airport) in owner_requests {
+    // Schedule only distinct physical requests. Followers never consume a slot.
+    let slots = crate::schedule::plan_slots(&owner_requests, &budget);
+    let mut progress_records = Vec::new();
+    for ((request, airport), slot) in owner_requests.into_iter().zip(airports).zip(slots) {
+        let index = slot.index;
+        let offset_ms = slot.offset_ms;
         let host = Arc::clone(
             hosts
                 .entry(request.host.to_ascii_lowercase())
@@ -898,8 +963,8 @@ pub(crate) async fn run_batch_checked(
         let qos = qos.clone();
         let progress_tx = progress_tx.clone();
         let members = group_members.get(&index).cloned().unwrap_or_default();
-        let started_flag = Arc::new(AtomicBool::new(false));
-        started_flags.insert(index, Arc::clone(&started_flag));
+        let progress = Arc::new(TransportProgress::new(request.target_id.clone(), start));
+        progress_records.push(Arc::clone(&progress));
         tasks.spawn(async move {
             // 发送时刻由统一调度器分配；任务本身不 sleep 决定间隔。
             let slot = start + Duration::from_millis(offset_ms);
@@ -930,13 +995,12 @@ pub(crate) async fn run_batch_checked(
                         }
                         if udp && *pause.borrow() { continue; }
                         // beta2 C1/C4：仅在真正获得全部并发槽并即将发起传输时登记“已开始”。
-                        started_flag.store(true, Ordering::SeqCst);
                         if let Some(tx) = &progress_tx {
                             let _ = tx.send(BatchEvent::Started {
                                 targets: members.iter().map(|(id, _)| id.clone()).collect(),
                             });
                         }
-                        let outcome = transport.fetch(request).await;
+                        let outcome = transport.fetch_tracked(request, &progress).await;
                         if matches!(outcome.status, Some(403 | 429)) {
                             http_stop_tx.send_replace(true);
                         }
@@ -971,19 +1035,13 @@ pub(crate) async fn run_batch_checked(
             completed.insert(index, outcome);
         }
     }
-    let mut aborted_owner_targets = std::collections::HashSet::new();
-    for (index, members) in &group_members {
-        let did_start = started_flags
-            .get(index)
-            .is_some_and(|flag| flag.load(Ordering::SeqCst));
-        if did_start {
-            for (target_id, is_owner) in members {
-                if *is_owner && !completed.contains_key(index) {
-                    aborted_owner_targets.insert(target_id.clone());
-                }
-            }
-        }
-    }
+    let transport_ledger = progress_records
+        .into_iter()
+        .filter_map(|progress| {
+            let entry = progress.entry.lock().unwrap();
+            (entry.dns_lookups > 0 || !entry.exchanges.is_empty()).then(|| entry.clone())
+        })
+        .collect();
     // 逆序分发：消费者保留同一样本，只由所有者记账；唯一请求直接移动大正文。
     let mut results = Vec::new();
     for (target, index, owner) in order.into_iter().rev() {
@@ -1005,7 +1063,7 @@ pub(crate) async fn run_batch_checked(
         items: results,
         timed_out,
         stopped_for_http,
-        aborted_owner_targets,
+        transport_ledger,
     })
 }
 

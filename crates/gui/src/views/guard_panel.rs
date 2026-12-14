@@ -637,7 +637,7 @@ fn current_guard_plan(registry: &Registry, state: &AppState, view: &GuardViewSta
     let (source_run_id, targets) = build_preview_targets(state, view);
     let results: Vec<parallaxe_core::contracts::ResultRecord> = state
         .active_run()
-        .map(|r| r.ordered_results().into_iter().cloned().collect())
+        .map(|r| r.current_run_results().into_iter().cloned().collect())
         .unwrap_or_default();
     let now = time::OffsetDateTime::now_utc();
     let source_interrupted = state.active_run().and_then(|r| r.termination())
@@ -1715,7 +1715,7 @@ fn render_purpose_and_selector_card(
             let search = view.service_search.trim().to_ascii_lowercase();
             if search.is_empty() {
                 if let Some(run) = state.active_run() {
-                    for r in run.ordered_results().into_iter().take(6) {
+                    for r in run.current_run_results().into_iter().take(6) {
                         if !candidate_ids.contains(&r.target) {
                             candidate_ids.push(r.target.clone());
                         }
@@ -1762,7 +1762,7 @@ fn render_purpose_and_selector_card(
                     let checked = view.selected_services.contains(&id);
                     let run_state = state
                         .active_run()
-                        .and_then(|r| r.result_for(&id))
+                        .and_then(|r| r.fresh_result_for(&id))
                         .map(|r| r.state);
                     let state_suffix = match run_state {
                         Some(State::Ok) => translate(locale, "gui.guard.chip.ok_blockable", &[]),
@@ -2182,7 +2182,7 @@ fn render_stage4_guard_audit_and_rollback_card(
     let (source_run_id, targets) = build_preview_targets(state, view);
     let results: Vec<parallaxe_core::contracts::ResultRecord> = state
         .active_run()
-        .map(|r| r.ordered_results().into_iter().cloned().collect())
+        .map(|r| r.current_run_results().into_iter().cloned().collect())
         .unwrap_or_default();
     let now = time::OffsetDateTime::now_utc();
     let source_interrupted = state.active_run().and_then(|r| r.termination())
@@ -2887,7 +2887,7 @@ fn build_preview_targets(state: &AppState, view: &GuardViewState) -> (String, Ve
     }
     if let Some(run) = state.active_run() {
         let mut ids: Vec<String> = run
-            .ordered_results()
+            .current_run_results()
             .into_iter()
             .map(|r| r.target.clone())
             .collect();

@@ -209,6 +209,25 @@ pub fn validate_imported_report(raw: &str) -> Result<Report, String> {
         ));
     }
 
+    let mut owners = std::collections::HashSet::new();
+    for group in &report.transport_ledger {
+        if !seen_targets.contains_key(group.owner.as_str())
+            || !owners.insert(&group.owner)
+            || report
+                .source_entry_for(&group.owner)
+                .is_some_and(|entry| entry.source_run_id != report.run_id)
+            || group.exchanges.iter().any(|hop| {
+                hop.headers_ms.is_some() != hop.status.is_some()
+                    || hop.headers_ms.is_some_and(|ms| ms < hop.submitted_ms)
+                    || hop
+                        .status
+                        .is_some_and(|status| !(100..=999).contains(&status))
+            })
+        {
+            return Err("传输阶段记录与本轮目标或时间不符".into());
+        }
+    }
+
     if !report.source_ledger.is_empty() {
         let mut seen_ledger = std::collections::HashSet::<&str>::new();
         for entry in &report.source_ledger {
@@ -240,6 +259,9 @@ pub fn validate_imported_report(raw: &str) -> Result<Report, String> {
                     ));
                 }
             }
+        }
+        if seen_ledger.len() != seen_targets.len() {
+            return Err("合并报告缺少逐项来源记录".into());
         }
     }
 

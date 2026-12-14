@@ -572,6 +572,38 @@ pub struct SourceLedgerEntry {
     pub evidence_refs: Vec<String>,
 }
 
+/// One client submission. Missing headers mean delivery is unknown.
+/// Times are monotonic offsets from batch start, never wall-clock timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpExchange {
+    pub family: AttemptFamily,
+    pub hop: u32,
+    pub submitted_ms: u64,
+    pub headers_ms: Option<u64>,
+    pub status: Option<u16>,
+}
+
+/// Only the owner of a shared request contributes to these counters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportLedgerEntry {
+    pub owner: String,
+    pub dns_lookups: u64,
+    pub exchanges: Vec<HttpExchange>,
+}
+
+impl TransportLedgerEntry {
+    pub fn submissions(&self) -> u64 {
+        self.exchanges.len() as u64
+    }
+
+    pub fn responses(&self) -> u64 {
+        self.exchanges
+            .iter()
+            .filter(|e| e.headers_ms.is_some())
+            .count() as u64
+    }
+}
+
 /// 报告封套（`parallaxe.report/v1`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
@@ -603,6 +635,9 @@ pub struct Report {
     /// Never replaces current-run `network_request_count`, `coverage`, or Guard inputs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_ledger: Vec<SourceLedgerEntry>,
+    /// Current-run transport facts only. Absent in older reports and offline fixtures.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transport_ledger: Vec<TransportLedgerEntry>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -646,6 +681,7 @@ impl Report {
             termination: Termination::Complete,
             exit_code: 0,
             source_ledger: Vec::new(),
+            transport_ledger: Vec::new(),
         }
     }
 

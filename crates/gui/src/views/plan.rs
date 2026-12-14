@@ -53,7 +53,7 @@ pub struct PlanDraft {
 
 impl PlanDraft {
     pub fn new(run: &RunView, target: &str) -> Self {
-        let r = run.result_for(target);
+        let r = run.fresh_result_for(target);
         Self {
             run_id: Some(run.run_id.clone()),
             target: target.to_owned(),
@@ -73,7 +73,7 @@ impl PlanDraft {
         run: Option<&RunView>,
         preselect_proactive_block: bool,
     ) -> Self {
-        let r = run.and_then(|rv| rv.result_for(target_id));
+        let r = run.and_then(|rv| rv.fresh_result_for(target_id));
         let mut selected = [false; 4];
         if preselect_proactive_block {
             selected[0] = true;

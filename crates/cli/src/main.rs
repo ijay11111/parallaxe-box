@@ -674,6 +674,7 @@ async fn run_check(registry: &Registry, args: CheckArgs) -> ExitCode {
         qos_control: None,
         offline_only: false,
         run_id: None,
+        confirmed_manifest: None,
     };
     if options.plan {
         return match runtime::network_plan(registry, &options) {
@@ -787,6 +788,7 @@ async fn run_check(registry: &Registry, args: CheckArgs) -> ExitCode {
             Ok(prep) => prep,
             Err(error) => return print_error(&error),
         };
+        options.confirmed_manifest = Some(std::sync::Arc::new(preflight.manifest));
         if !prep.note.is_empty() {
             emit!(writeln, stderr, "代理路径：{}", prep.note);
         }

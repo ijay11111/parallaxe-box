@@ -29,6 +29,10 @@
       "enum": ["COMPLETE", "CANCELLED", "GLOBAL_TIMEOUT", "FAILED", "PARTIAL"]
     },
     "exit_code": { "enum": [0, 1, 2, 3] },
+    "transport_ledger": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/transport_ledger_entry" }
+    },
     "source_ledger": {
       "type": "array",
       "items": { "$ref": "#/$defs/source_ledger_entry" }
@@ -55,6 +59,28 @@
     "u32": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
     "u64": { "type": "integer", "minimum": 0, "maximum": 18446744073709551615 },
     "time": { "type": "string", "format": "date-time" },
+    "transport_ledger_entry": {
+      "type": "object",
+      "properties": {
+        "owner": { "type": "string", "minLength": 1 },
+        "dns_lookups": { "$ref": "#/$defs/u64" },
+        "exchanges": { "type": "array", "items": { "$ref": "#/$defs/http_exchange" } }
+      },
+      "required": ["owner", "dns_lookups", "exchanges"],
+      "additionalProperties": false
+    },
+    "http_exchange": {
+      "type": "object",
+      "properties": {
+        "family": { "enum": ["AUTO", "V4", "V6", "UNKNOWN"] },
+        "hop": { "$ref": "#/$defs/u32" },
+        "submitted_ms": { "$ref": "#/$defs/u64" },
+        "headers_ms": { "oneOf": [{ "$ref": "#/$defs/u64" }, { "type": "null" }] },
+        "status": { "type": ["integer", "null"], "minimum": 100, "maximum": 999 }
+      },
+      "required": ["family", "hop", "submitted_ms", "headers_ms", "status"],
+      "additionalProperties": false
+    },
     "confidence": { "enum": ["HIGH", "MEDIUM", "LOW", "NONE"] },
     "source": {
       "enum": [

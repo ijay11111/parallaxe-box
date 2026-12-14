@@ -367,6 +367,7 @@ fn check_options(args: &Value) -> Result<CheckOptions, &'static str> {
         return Err("INVALID_ARGUMENT");
     }
     Ok(CheckOptions {
+        confirmed_manifest: None,
         profile,
         groups,
         targets,

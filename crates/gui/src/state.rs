@@ -208,6 +208,25 @@ impl RunView {
             run.imported_source_ledger
                 .insert(entry.target_id.clone(), entry.clone());
         }
+        // The coverage snapshot belongs to this run, even for a merged export.
+        // Historical rows must not turn a selected-but-skipped target into a success.
+        for row in &report.results {
+            if !run.is_inherited_result(&row.target) {
+                run.selected_ids.push(row.target.clone());
+                if row.state != State::Unsupported {
+                    run.admitted_ids.push(row.target.clone());
+                }
+            }
+        }
+        for u in report.coverage.uncovered.iter().filter(|u| u.selected) {
+            if !run.selected_ids.contains(&u.target) {
+                run.selected_ids.push(u.target.clone());
+                run.skipped.push(SkippedEntry {
+                    target: u.target.clone(),
+                    reason: u.reason.clone(),
+                });
+            }
+        }
         sync_terminal_report(&mut run, report);
         run
     }
@@ -243,7 +262,7 @@ impl RunView {
 
     /// 由来源元数据统计的保留历史项数（独立于本轮请求数与覆盖率）。
     pub fn inherited_count(&self) -> usize {
-        self.ordered_results()
+        self.merged_results()
             .into_iter()
             .filter(|r| self.is_inherited_result(&r.target))
             .count()
@@ -264,6 +283,17 @@ impl RunView {
     /// 若本轮为局部重测（`reprobe_from.is_some()`），则按来源轮次顺序合并展示：
     /// 被重测项优先展示本轮新结果，未重测项原样保留继承结果（不缩水、不覆盖历史 run）。
     pub fn ordered_results(&self) -> Vec<&ResultRecord> {
+        self.merged_results()
+            .into_iter()
+            .filter(|r| {
+                !self.is_inherited_result(&r.target) || !self.selected_ids.contains(&r.target)
+            })
+            .collect()
+    }
+
+    /// The complete historical snapshot, including older evidence for a skipped row.
+    /// Only lineage and explicitly merged exports use this as a source.
+    fn merged_results(&self) -> Vec<&ResultRecord> {
         if self.reprobe_from.is_none() {
             if let Some(report) = &self.report {
                 return report.results.iter().collect();
@@ -277,7 +307,10 @@ impl RunView {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for id in &self.inherited_order {
-            if let Some(rec) = self.result_for(id) {
+            if let Some(rec) = self
+                .fresh_result_for(id)
+                .or_else(|| self.historical_result_for(id))
+            {
                 if seen.insert(rec.target.as_str()) {
                     out.push(rec);
                 }
@@ -301,10 +334,22 @@ impl RunView {
         out
     }
 
-    /// 查找指定目标的结果（局部重测时优先本轮新值，其余回退到继承自来源轮次的原值）。
+    /// Keep an older observation accessible without presenting it as the new result.
+    pub fn historical_result_for(&self, target_id: &str) -> Option<&ResultRecord> {
+        if self.imported && self.is_inherited_result(target_id) {
+            return self.results_by_target.get(target_id);
+        }
+        self.inherited_results.get(target_id)
+    }
+
     pub fn result_for(&self, target_id: &str) -> Option<&ResultRecord> {
-        self.fresh_result_for(target_id)
-            .or_else(|| self.inherited_results.get(target_id))
+        self.fresh_result_for(target_id).or_else(|| {
+            if self.selected_ids.iter().any(|id| id == target_id) {
+                None
+            } else {
+                self.historical_result_for(target_id)
+            }
+        })
     }
 
     /// 该目标当前展示的结果是否来自上一轮继承（本轮未产生新结果）。
@@ -377,7 +422,7 @@ impl RunView {
     /// 9 态全局计数（永远基于全量结果，不受筛选影响）。
     pub fn state_counts(&self) -> StateCounts {
         let mut counts = StateCounts::default();
-        for result in self.ordered_results() {
+        for result in self.current_run_results() {
             counts.record(result.state);
         }
         counts
@@ -385,7 +430,7 @@ impl RunView {
 
     /// 全局冲突总数（包含 `state == Conflict` 或 `conflicts` 非空的目标；不受筛选影响）。
     pub fn total_conflict_targets(&self) -> usize {
-        self.ordered_results()
+        self.current_run_results()
             .into_iter()
             .filter(|r| r.state == State::Conflict || !r.conflicts.is_empty())
             .count()
@@ -393,7 +438,7 @@ impl RunView {
 
     /// 全局未知项总数（`state == Unknown`；不受筛选影响）。
     pub fn total_unknown_targets(&self) -> usize {
-        self.ordered_results()
+        self.current_run_results()
             .into_iter()
             .filter(|r| r.state == State::Unknown)
             .count()
@@ -610,7 +655,7 @@ impl AppState {
             return Some(copy);
         }
 
-        let ordered = run.ordered_results();
+        let ordered = run.merged_results();
         let mut merged_results = Vec::with_capacity(ordered.len());
         let mut ledger = Vec::with_capacity(ordered.len());
         for rec in ordered {
@@ -738,6 +783,11 @@ impl AppState {
         run.ordered_results()
             .into_iter()
             .filter(|result| {
+                if self.filter_bucket != ServiceFilterBucket::All
+                    && run.is_inherited_result(&result.target)
+                {
+                    return false;
+                }
                 match self.filter_bucket {
                     ServiceFilterBucket::All => {}
                     ServiceFilterBucket::Ok => {
@@ -823,7 +873,7 @@ impl AppState {
                     let mut seen_order = BTreeSet::new();
                     let mut inherited_results: HashMap<String, ResultRecord> = HashMap::new();
                     let mut inherited_result_sources: HashMap<String, String> = HashMap::new();
-                    for rec in parent.ordered_results() {
+                    for rec in parent.merged_results() {
                         if seen_order.insert(rec.target.clone()) {
                             inherited_order.push(rec.target.clone());
                         }
