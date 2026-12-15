@@ -267,6 +267,65 @@ pub fn plain_skip_brief(code: &str, locale: Locale) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum OpenRow<'a> {
+    Pending(&'static str),
+    Skipped(&'a str),
+}
+
+impl OpenRow<'_> {
+    fn label(self, locale: Locale) -> String {
+        let key = match self {
+            Self::Pending(key) => key,
+            Self::Skipped(_) => "gui.matrix.skipped_badge",
+        };
+        translate(locale, key, &[])
+    }
+
+    fn detail(self, locale: Locale) -> String {
+        match self {
+            Self::Pending(_) => translate(locale, "gui.common.running_wait", &[]),
+            Self::Skipped(reason) => plain_skip_brief(reason, locale),
+        }
+    }
+}
+
+fn open_rows(run: &RunView) -> Vec<(&str, OpenRow<'_>)> {
+    let pending = run.selected_ids.iter().filter_map(|id| {
+        run.pending_reprobe_label(id)
+            .map(|key| (id.as_str(), OpenRow::Pending(key)))
+    });
+    let skipped = run
+        .effective_skipped()
+        .into_iter()
+        .map(|s| (s.target.as_str(), OpenRow::Skipped(s.reason.as_str())));
+    pending.chain(skipped).collect()
+}
+
+fn filtered_open_rows<'a>(
+    run: &'a RunView,
+    state: &AppState,
+    matches_group: impl Fn(&str) -> bool,
+) -> Vec<(&'a str, OpenRow<'a>)> {
+    if !matches!(
+        state.filter_bucket,
+        ServiceFilterBucket::All | ServiceFilterBucket::IdleOrSkipped
+    ) || state.filter_state.is_some()
+    {
+        return Vec::new();
+    }
+    let query = state.search_query.trim().to_ascii_lowercase();
+    open_rows(run).into_iter()
+        .filter(|(id, _)| state.filter_bucket == ServiceFilterBucket::All
+            || run.selected_ids.iter().any(|selected| selected == id))
+        .filter(|(id, _)| matches_group(id))
+        .filter(|(id, row)| query.is_empty()
+            || id.to_ascii_lowercase().contains(&query)
+            || service_name(id).to_ascii_lowercase().contains(&query)
+            || matches!(row, OpenRow::Skipped(reason) if reason.to_ascii_lowercase().contains(&query)))
+        .collect()
+}
+
 /// 计算当前筛选与排序下可见的目标 ID 列表（供详情抽屉「上一项 / 下一项」严格对齐可见顺序）。
 pub fn visible_target_order(
     registry: &Registry,
@@ -289,32 +348,11 @@ pub fn visible_target_order(
         rows.sort_by_key(|r| priority(r));
     }
     let mut ids: Vec<String> = rows.into_iter().map(|r| r.target.clone()).collect();
-    if matches!(
-        state.filter_bucket,
-        ServiceFilterBucket::All | ServiceFilterBucket::IdleOrSkipped
-    ) && state.filter_state.is_none()
-    {
-        let query = state.search_query.trim().to_ascii_lowercase();
-        for s in run.effective_skipped() {
-            if run.result_for(&s.target).is_some() {
-                continue;
-            }
-            if !matches_group(&s.target) {
-                continue;
-            }
-            if !query.is_empty() {
-                let hit_id = s.target.to_ascii_lowercase().contains(&query);
-                let hit_name = service_name(&s.target)
-                    .to_ascii_lowercase()
-                    .contains(&query);
-                let hit_reason = s.reason.to_ascii_lowercase().contains(&query);
-                if !hit_id && !hit_name && !hit_reason {
-                    continue;
-                }
-            }
-            ids.push(s.target.clone());
-        }
-    }
+    ids.extend(
+        filtered_open_rows(run, state, matches_group)
+            .into_iter()
+            .map(|(id, _)| id.to_owned()),
+    );
     ids
 }
 
@@ -1302,16 +1340,8 @@ pub fn render(
         .active_run()
         .map(|r| r.ordered_results().len())
         .unwrap_or(0);
-    let skipped_only_total = state
-        .active_run()
-        .map(|r| {
-            r.effective_skipped()
-                .into_iter()
-                .filter(|s| r.result_for(&s.target).is_none())
-                .count()
-        })
-        .unwrap_or(0);
-    let total_run_count = total_results_count + skipped_only_total;
+    let total_run_count =
+        total_results_count + state.active_run().map_or(0, |r| open_rows(r).len());
     let is_running = state.active_run().is_some_and(|r| r.running);
     let is_fixture_run = state.active_run().is_some_and(|r| r.is_fixture);
     let is_autonomous = state
@@ -1340,8 +1370,8 @@ pub fn render(
             for r in run.ordered_results() {
                 seen.insert(target_group_label(registry, &r.target, locale));
             }
-            for s in run.effective_skipped() {
-                seen.insert(target_group_label(registry, &s.target, locale));
+            for (id, _) in open_rows(run) {
+                seen.insert(target_group_label(registry, id, locale));
             }
             available_groups = seen.into_iter().collect();
         }
@@ -1581,34 +1611,8 @@ pub fn render(
         rows.sort_by_key(|r| priority(r));
     }
 
-    // 收集符合筛选条件的已跳过目标（含局部重测继承的未重测跳过项）
-    let query_lower = state.search_query.trim().to_ascii_lowercase();
-    let skipped_rows: Vec<(&str, &str)> = if matches!(
-        state.filter_bucket,
-        ServiceFilterBucket::All | ServiceFilterBucket::IdleOrSkipped
-    ) && state.filter_state.is_none()
-    {
-        run.effective_skipped()
-            .into_iter()
-            .filter(|s| run.result_for(&s.target).is_none())
-            .filter(|s| matches_group(&s.target))
-            .filter(|s| {
-                if query_lower.is_empty() {
-                    return true;
-                }
-                s.target.to_ascii_lowercase().contains(&query_lower)
-                    || service_name(&s.target)
-                        .to_ascii_lowercase()
-                        .contains(&query_lower)
-                    || s.reason.to_ascii_lowercase().contains(&query_lower)
-            })
-            .map(|s| (s.target.as_str(), s.reason.as_str()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let shown_count = rows.len() + skipped_rows.len();
+    let open_rows = filtered_open_rows(run, state, matches_group);
+    let shown_count = rows.len() + open_rows.len();
     let any_filter = state.has_active_filters() || group_filter.is_some();
     let can_select_reprobe = !is_fixture_run;
     let can_launch_reprobe = !is_fixture_run && !is_running;
@@ -1616,7 +1620,7 @@ pub fn render(
     for r in &rows {
         visible_selectable_ids.push(r.target.clone());
     }
-    for (tid, _) in &skipped_rows {
+    for (tid, _) in &open_rows {
         visible_selectable_ids.push((*tid).to_string());
     }
     let attention_visible_ids: Vec<String> = rows
@@ -1942,11 +1946,11 @@ pub fn render(
 
         enum CardEntry<'a> {
             Result(&'a ResultRecord),
-            Skipped(&'a str, &'a str),
+            Open(&'a str, OpenRow<'a>),
         }
         let mut entries: Vec<CardEntry<'_>> = rows.iter().copied().map(CardEntry::Result).collect();
-        for (tid, rsn) in &skipped_rows {
-            entries.push(CardEntry::Skipped(tid, rsn));
+        for (tid, row) in &open_rows {
+            entries.push(CardEntry::Open(tid, *row));
         }
 
         for (chunk_idx, chunk) in entries.chunks(cols).enumerate() {
@@ -2120,7 +2124,7 @@ pub fn render(
                                 actions.push(UiAction::SelectTarget(r.target.clone()));
                             }
                         }
-                        CardEntry::Skipped(tid, rsn) => {
+                        CardEntry::Open(tid, row) => {
                             let is_selected = selected_target_id.as_deref() == Some(*tid);
                             let is_checked =
                                 can_select_reprobe && state.reprobe_selection.contains(*tid);
@@ -2207,10 +2211,7 @@ pub fn render(
                                     ui.horizontal(|ui| {
                                         render_pill(
                                             ui,
-                                            &format!(
-                                                "· {}",
-                                                translate(locale, "gui.matrix.skipped_badge", &[])
-                                            ),
+                                            &format!("· {}", row.label(locale)),
                                             p.text_secondary,
                                             p.card,
                                             p.border,
@@ -2234,7 +2235,7 @@ pub fn render(
                                     ui.add_space(SPACE_2);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(plain_skip_brief(rsn, locale))
+                                            RichText::new(row.detail(locale))
                                                 .size(FONT_META)
                                                 .color(p.text_muted),
                                         )
@@ -2463,7 +2464,7 @@ pub fn render(
                 }
             });
         }
-        for (tid, rsn) in &skipped_rows {
+        for (tid, row) in &open_rows {
             ui.add_space(SPACE_2);
             let is_selected = selected_target_id.as_deref() == Some(*tid);
             let is_checked = can_select_reprobe && state.reprobe_selection.contains(*tid);
@@ -2539,10 +2540,7 @@ pub fn render(
                             );
                             render_pill(
                                 col_ui,
-                                &format!(
-                                    "· {}",
-                                    translate(locale, "gui.matrix.skipped_badge", &[])
-                                ),
+                                &format!("· {}", row.label(locale)),
                                 p.text_secondary,
                                 p.card,
                                 p.border,
@@ -2561,7 +2559,7 @@ pub fn render(
                                 RichText::new(&col_labels[3]).size(11.0).color(p.text_muted),
                             );
                             col_ui.label(
-                                RichText::new(plain_skip_brief(rsn, locale))
+                                RichText::new(row.detail(locale))
                                     .size(FONT_META)
                                     .color(p.text_muted),
                             );
@@ -2912,8 +2910,8 @@ pub fn render(
                         });
                     }
 
-                    // 已跳过条目行（严格对齐 4 列，整行点击查看详情）
-                    for (s_idx, (tid, rsn)) in skipped_rows.iter().enumerate() {
+                    // 待测或跳过行（严格对齐 4 列，整行点击查看详情）
+                    for (s_idx, (tid, row)) in open_rows.iter().enumerate() {
                         ui.push_id(("skip_row", *tid), |ui| {
                             let is_selected = selected_target_id.as_deref() == Some(*tid);
                             let is_checked =
@@ -2988,14 +2986,7 @@ pub fn render(
                                         cell(ui, widths[1], content_h, |ui| {
                                             render_pill(
                                                 ui,
-                                                &format!(
-                                                    "· {}",
-                                                    translate(
-                                                        locale,
-                                                        "gui.matrix.skipped_badge",
-                                                        &[]
-                                                    )
-                                                ),
+                                                &format!("· {}", row.label(locale)),
                                                 p.text_secondary,
                                                 p.card_alt,
                                                 p.border,
@@ -3006,16 +2997,12 @@ pub fn render(
                                         });
                                         cell(ui, widths[3], content_h, |ui| {
                                             ui.label(
-                                                RichText::new(translate(
-                                                    locale,
-                                                    "gui.matrix.exec.skipped",
-                                                    &[],
-                                                ))
-                                                .size(FONT_META)
-                                                .color(p.text_muted),
+                                                RichText::new(row.label(locale))
+                                                    .size(FONT_META)
+                                                    .color(p.text_muted),
                                             );
                                             ui.label(
-                                                RichText::new(plain_skip_brief(rsn, locale))
+                                                RichText::new(row.detail(locale))
                                                     .size(FONT_META)
                                                     .color(p.text_muted),
                                             );

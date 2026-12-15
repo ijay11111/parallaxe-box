@@ -344,6 +344,29 @@ async fn partial_reprobe_merges_reprobed_subset_preserving_remaining_and_history
         EventName::PreflightReady,
         serde_json::json!({"admitted_ids":[a],"skipped":[{"target":b,"reason":"NO_ADMISSION"}]}),
     ));
+    use parallaxe_gui::views::service_matrix::visible_target_order;
+    let registry = Registry::embedded().unwrap();
+    let visible = visible_target_order(&registry, &skipped, None);
+    assert_eq!(visible.len(), 10);
+    assert!(visible.contains(a) && visible.contains(b));
+    skipped.apply(&ev(
+        "B",
+        3,
+        EventName::TargetStarted,
+        serde_json::json!({"target":a}),
+    ));
+    let running = &skipped.runs["B"];
+    assert!(running.in_progress_targets.contains(a));
+    assert!(running.result_for(a).is_none() && running.result_for(b).is_none());
+    assert_eq!(running.current_run_results().len(), 0);
+    assert_eq!(running.state_counts().ok, 0);
+    assert_eq!(running.effective_skipped().len(), 1);
+    assert_eq!(running.request_counts(), (0, 0));
+    skipped.filter_bucket = ServiceFilterBucket::IdleOrSkipped;
+    let pending = visible_target_order(&registry, &skipped, None);
+    assert_eq!(pending.len(), 2);
+    assert!(pending.contains(a) && pending.contains(b));
+    skipped.filter_bucket = ServiceFilterBucket::All;
     let mut partial = make_report(
         "B",
         vec![make_record(
@@ -367,7 +390,16 @@ async fn partial_reprobe_merges_reprobed_subset_preserving_remaining_and_history
         .push(parallaxe_core::verdict::covered(&partial.results[0], true));
     skipped.apply(&ev(
         "B",
-        3,
+        4,
+        EventName::TargetFinished,
+        serde_json::json!({"result":partial.results[0]}),
+    ));
+    let visible = visible_target_order(&registry, &skipped, None);
+    assert_eq!(visible.len(), 10);
+    assert_eq!(visible.iter().filter(|id| *id == a).count(), 1);
+    skipped.apply(&ev(
+        "B",
+        5,
         EventName::RunFinished,
         serde_json::json!({"report":partial}),
     ));

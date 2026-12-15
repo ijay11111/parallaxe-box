@@ -121,3 +121,97 @@ async fn empty_admission_skips_prep_dns_http_and_rejects_changed_scope() {
         .await
         .is_err());
 }
+
+fn confirmed_pair() -> (Registry, CheckOptions) {
+    let mut registry = Registry::embedded().unwrap();
+    registry.set_distribution_mode(true);
+    let owner = "google.drive".to_owned();
+    let alias = registry
+        .import_user_target_replacing(
+            parallaxe_core::targets::UserTargetImportInput {
+                id: Some("user.shared".into()),
+                url: registry.get(&owner).unwrap().raw.url.clone(),
+                surface: None,
+                signals: vec!["rule.http".into()],
+                allow_insecure_http: false,
+                user_group: None,
+            },
+            true,
+            true,
+        )
+        .unwrap();
+    let mut opts = CheckOptions {
+        run_id: Some("shared".into()),
+        targets: vec![owner, alias.id.clone()],
+        ..Default::default()
+    };
+    registry
+        .authorize_session_once_for_run(&[alias.id], true, opts.run_id.clone(), 60, None)
+        .unwrap();
+    let manifest = runtime::preflight_gate(&registry, &opts).unwrap().manifest;
+    assert_eq!(manifest.admitted_ids, opts.targets);
+    assert_eq!(manifest.prepared_urls.len(), 1);
+    opts.confirmed_manifest = Some(Arc::new(manifest));
+    (registry, opts)
+}
+
+#[tokio::test]
+async fn interrupted_shared_request_bills_only_owner() {
+    let (registry, opts) = confirmed_pair();
+    assert_eq!(
+        runtime::network_plan(&registry, &opts)
+            .unwrap()
+            .logical_probes,
+        1
+    );
+    let (cancel, rx) = watch::channel(false);
+    let out = runtime::run_check_streaming(
+        &registry,
+        &opts,
+        Some(Arc::new(Interrupt {
+            submitted: 1,
+            cancel,
+        })),
+        true,
+        None,
+        rx,
+        None,
+    )
+    .await
+    .unwrap();
+    let report = out.report;
+    assert_eq!(report.termination, Termination::Cancelled);
+    assert_eq!(report.transport_ledger.len(), 1);
+    assert_eq!(report.transport_ledger[0].owner, opts.targets[0]);
+    assert_eq!(report.network_request_count, 1);
+    assert_eq!(report.results.len(), 2);
+    assert_eq!(report.results[0].request_count, 1);
+    assert_eq!(report.results[1].request_count, 0);
+    assert!(registry.active_session_grant_snapshot().is_none());
+}
+
+#[tokio::test]
+async fn revoked_confirmation_rejects_before_preparation_and_run_started() {
+    let (registry, opts) = confirmed_pair();
+    registry.revoke_session_grant_for_run("shared");
+    assert!(runtime::preflight_gate(&registry, &opts).is_err());
+    assert!(runtime::prepare_network(&registry, &opts).await.is_err());
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (cancel, rx) = watch::channel(false);
+    let err = runtime::run_check_streaming(
+        &registry,
+        &opts,
+        Some(Arc::new(Interrupt {
+            submitted: 1,
+            cancel,
+        })),
+        true,
+        None,
+        rx,
+        Some(tx),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("preflight"));
+    assert!(events.try_recv().is_err());
+}

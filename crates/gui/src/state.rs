@@ -400,6 +400,22 @@ impl RunView {
         }
     }
 
+    /// 重测结果返回前保留本轮占位，历史记录只在详情中展示。
+    pub fn pending_reprobe_label(&self, id: &str) -> Option<&'static str> {
+        if !self.running
+            || !self.reprobe_targets.contains(id)
+            || self.fresh_result_for(id).is_some()
+            || self.skipped.iter().any(|s| s.target == id)
+        {
+            return None;
+        }
+        Some(if self.in_progress_targets.contains(id) {
+            "gui.matrix.exec.running"
+        } else {
+            "gui.matrix.exec.waiting"
+        })
+    }
+
     /// 合并后的有效跳过列表（本轮跳过 + 继承自来源轮次且尚未产出新结果的跳过项）。
     pub fn effective_skipped(&self) -> Vec<&SkippedEntry> {
         let mut out = Vec::new();

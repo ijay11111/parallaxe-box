@@ -784,11 +784,11 @@ async fn run_check(registry: &Registry, args: CheckArgs) -> ExitCode {
             preflight.manifest.prepared_hosts.len()
         );
         // 有界代理探测/模式求值：在产生目标 HTTP 请求前完成；`--plan` 已在上面返回。
-        let prep = match runtime::prepare_network_for(&preflight.manifest, &options).await {
+        options.confirmed_manifest = Some(std::sync::Arc::new(preflight.manifest));
+        let prep = match runtime::prepare_network(registry, &options).await {
             Ok(prep) => prep,
             Err(error) => return print_error(&error),
         };
-        options.confirmed_manifest = Some(std::sync::Arc::new(preflight.manifest));
         if !prep.note.is_empty() {
             emit!(writeln, stderr, "代理路径：{}", prep.note);
         }

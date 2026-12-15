@@ -502,12 +502,12 @@ async fn worker_loop(
                             continue;
                         }
                     };
-                    options.confirmed_manifest = Some(Arc::new(preflight.manifest.clone()));
+                    options.confirmed_manifest = Some(Arc::new(preflight.manifest));
                     // beta2 C2：网络准备阶段也监听取消信号，避免准备期无法打断。
                     let prep = tokio::select! {
                         biased;
                         _ = cancel_rx.wait_for(|cancel| *cancel) => None,
-                        res = runtime::prepare_network_for(&preflight.manifest, &options) => Some(res),
+                        res = runtime::prepare_network(&registry, &options) => Some(res),
                     };
                     let Some(prep_res) = prep else {
                         registry.revoke_session_grant_for_run(&run_id);

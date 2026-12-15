@@ -388,21 +388,8 @@ pub async fn prepare_network(
 ) -> Result<crate::proxy::NetworkPrep, ConfigError> {
     // beta2 A2：先本地预检，只准备「已获准」目标的主机。
     // 零准入时 prepared_hosts 为空，proxy::prepare 不接触任何目标端点。
-    let preflight = preflight_gate(registry, options)?;
-    prepare_network_for(&preflight.manifest, options).await
-}
-
-/// 用已产生的 RunManifest 准备网络（CLI/GUI 可在预算确认后显式调用）。
-/// 只接触 manifest.prepared_urls / prepared_hosts，绝不使用全选集主机。
-pub async fn prepare_network_for(
-    manifest: &crate::RunManifest,
-    options: &CheckOptions,
-) -> Result<crate::proxy::NetworkPrep, ConfigError> {
-    verify_scope(options, manifest)?;
-    if manifest.admission_count > SAFE_NEW_CONNECTION_BUDGET && !manifest.budget_confirmed {
-        return Err(ConfigError::field("budget", "本次运行需要重新确认预算"));
-    }
-    let hosts = crate::manifest::admitted_hosts(manifest);
+    let manifest = preflight_gate(registry, options)?.manifest;
+    let hosts = crate::manifest::admitted_hosts(&manifest);
     if hosts.is_empty() && manifest.prepared_urls.is_empty() {
         // beta2 A2：零获准目标时完全跳过 prepare——包括 Auto 的候选端口探测、
         // CONNECT 握手与 PAC 下载。返回直连占位即可；没有目标会被尝试。

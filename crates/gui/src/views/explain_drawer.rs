@@ -1000,6 +1000,9 @@ fn render_skipped_or_uncovered_body(
             );
         });
         ui.add_space(SPACE_2);
+    } else if let Some(label) = active_run.and_then(|r| r.pending_reprobe_label(target_id)) {
+        ui.label(translate(locale, label, &[]));
+        ui.add_space(SPACE_2);
     } else if let Some(uncov) = active_run
         .and_then(|run| run.coverage.as_ref())
         .and_then(|c| c.uncovered.iter().find(|u| u.target == target_id))
