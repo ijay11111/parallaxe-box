@@ -17,6 +17,7 @@ pub mod app_icon;
 pub mod commands;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod folder_picker;
+pub mod hero_globe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod icons;
 #[cfg(not(target_arch = "wasm32"))]

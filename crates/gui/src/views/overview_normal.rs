@@ -6,20 +6,24 @@
 //! - 底部双栏上下文卡等宽对齐，间距 16px，窄屏自动切单列堆叠。
 
 use crate::{
+    hero_globe::{paint_hero_sky_and_globe, HERO_COLORS},
     icons::{icon, icon_tile, IconKind},
     layout::ActiveTab,
     state::{AppState, RunView, ServiceFilterBucket},
     theme::{
-        card_frame, lerp_color, render_animated_bar, render_pill, render_state_badge,
-        spaced_columns, state_badge, Palette, ThemeMode, FONT_BODY, FONT_DISPLAY, FONT_META,
-        FONT_TITLE, RADIUS_LG, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+        card_frame, render_animated_bar, render_pill, render_state_badge, spaced_columns,
+        state_badge, Palette, ThemeMode, FONT_BODY, FONT_DISPLAY, FONT_META, FONT_TITLE, RADIUS_MD,
+        SPACE_1, SPACE_2, SPACE_3, SPACE_4,
     },
     views::{
         service_matrix::{service_name, summary as row_summary},
         UiAction,
     },
 };
-use egui::{pos2, vec2, Align2, Color32, FontId, Margin, RichText, Rounding, Sense, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Rounding, Sense, Stroke, Ui,
+    UiBuilder,
+};
 use parallaxe_core::contracts::{AttemptFamily, ObservedFamily, State};
 use parallaxe_core::i18n::{translate, Locale};
 
@@ -279,126 +283,333 @@ pub enum OverviewServiceTab {
     All,
 }
 
-/// beta3 G5 原型首屏英雄卡（渐变夜空 + 示意经纬弧线背景 + 已覆盖 N/M + 新测/保留历史/跳过快速跳转）。
-/// 背景图形严格声明仅为界面示意，不代表真实出口或实测路由。
+/// 英雄卡配置参数（连接 `app.rs` 状态与纯视觉渲染，不含判定逻辑）。
+pub struct HeroBannerProps<'a> {
+    pub run: Option<&'a RunView>,
+    pub run_index: Option<usize>,
+    pub scope_action: UiAction,
+    pub show_start_cta: bool,
+    pub pending: bool,
+    pub animate: bool,
+    pub authorized_badge: Option<String>,
+}
+
+/// beta3 返工 A：原型级英雄卡（深空渐变 + 3D 点阵地球与流光动画 + 大标题覆盖统计 + 卡内主 CTA + 覆盖明细入口）。
+/// 背景图形严格声明仅为界面装饰示意，不代表真实出口位置或实测路由。
 pub fn hero_banner(
     ui: &mut Ui,
-    p: Palette,
-    run: &RunView,
-    theme: ThemeMode,
+    props: HeroBannerProps<'_>,
     locale: Locale,
     actions: &mut Vec<UiAction>,
 ) {
-    let is_light = matches!(theme, ThemeMode::Light);
-    let bg_fill = lerp_color(p.card, p.info_bg, if is_light { 0.55 } else { 0.45 });
-    let arc_color = p.info_fg.gamma_multiply(if is_light { 0.24 } else { 0.28 });
-    let node_color = p.accent.gamma_multiply(if is_light { 0.55 } else { 0.65 });
+    let hc = HERO_COLORS;
+    let card_w = ui.available_width().max(260.0);
+    let compact = card_w < 640.0;
+    let has_run = props.run.is_some();
+    let card_h = if has_run {
+        if compact {
+            274.0
+        } else {
+            238.0
+        }
+    } else if compact {
+        112.0
+    } else {
+        88.0
+    };
 
-    let covered_n = run
-        .coverage
-        .as_ref()
-        .map(|c| c.covered.len())
-        .unwrap_or_else(|| run.ordered_results().len());
-    let selected_n = run
-        .coverage
-        .as_ref()
-        .map(|c| c.selected_count as usize)
-        .unwrap_or_else(|| run.selected_ids.len().max(covered_n));
-    let total_rows = run.ordered_results().len();
-    let inherited_n = run.inherited_count();
-    let fresh_n = total_rows.saturating_sub(inherited_n);
-    let skipped_n = run.effective_skipped().len();
+    let (card_rect, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
+    paint_hero_sky_and_globe(ui, card_rect, props.animate, 18.0);
 
-    let resp = egui::Frame::none()
-        .fill(bg_fill)
-        .stroke(Stroke::new(1.0_f32, p.border))
-        .rounding(Rounding::same(RADIUS_LG))
-        .inner_margin(Margin::symmetric(SPACE_4, SPACE_2))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+    // 左侧文案与主行动区（桌面端占 ≤64% 宽，完整让出右侧发光 3D 地球；窄屏全宽）
+    let pad_x = if compact { 16.0 } else { 26.0 };
+    let pad_y = if has_run {
+        if compact {
+            14.0
+        } else {
+            16.0
+        }
+    } else {
+        10.0
+    };
+    let copy_w = if compact {
+        (card_rect.width() - pad_x * 2.0).max(180.0)
+    } else {
+        (card_rect.width() * 0.64 - pad_x).max(320.0)
+    };
+    let copy_rect = Rect::from_min_max(
+        pos2(card_rect.left() + pad_x, card_rect.top() + pad_y),
+        pos2(
+            (card_rect.left() + pad_x + copy_w).min(card_rect.right() - pad_x),
+            card_rect.bottom() - 12.0,
+        ),
+    );
+
+    ui.allocate_new_ui(UiBuilder::new().max_rect(copy_rect), |ui| {
+        ui.set_clip_rect(card_rect.shrink(1.0));
+        if let Some(run) = props.run {
+            let covered_n = run
+                .coverage
+                .as_ref()
+                .map(|c| c.covered.len())
+                .unwrap_or_else(|| run.ordered_results().len());
+            let selected_n = run
+                .coverage
+                .as_ref()
+                .map(|c| c.selected_count as usize)
+                .unwrap_or_else(|| run.selected_ids.len().max(covered_n));
+            let total_rows = run.ordered_results().len();
+            let inherited_n = run.inherited_count();
+            let fresh_n = total_rows.saturating_sub(inherited_n);
+            let skipped_n = run.effective_skipped().len();
+
+            // 第 1 行：状态标 + 轮次与请求摘要
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                let status_label = if run.running {
+                    translate(locale, "gui.matrix.exec.running", &[])
+                } else if run.is_fixture {
+                    translate(locale, "gui.matrix.exec.fixture", &[])
+                } else {
+                    translate(locale, "gui.matrix.exec.done", &[])
+                };
+                icon(ui, IconKind::Overview, 14.0, hc.status_icon);
+                ui.label(
+                    RichText::new(status_label)
+                        .size(13.0)
+                        .strong()
+                        .color(hc.status_fg),
+                );
+                let mode_tag = if run.is_fixture {
+                    translate(locale, "gui.explain.source.fixture", &[])
+                } else {
+                    let num = props.run_index.unwrap_or(1);
+                    let (reqs, _) = run.request_counts();
+                    if locale == Locale::EnUs {
+                        format!("Run #{num:02} · Live requests {reqs}")
+                    } else {
+                        format!("第 {num:02} 轮 · 真实请求 {reqs}")
+                    }
+                };
+                ui.label(RichText::new("|").size(12.0).color(hc.divider));
+                ui.label(RichText::new(mode_tag).size(12.0).color(hc.subtitle));
+            });
+
+            ui.add_space(if compact { 6.0 } else { 8.0 });
+
+            // 第 2 行：大标题「已覆盖 N / M 项目标」
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 2.0);
+                let head_size = if compact { 20.0 } else { 24.0 };
+                let num_size = if compact { 28.0 } else { 34.0 };
+                let den_size = if compact { 23.0 } else { 28.0 };
                 ui.label(
                     RichText::new(translate(locale, "gui.overview.hero.covered", &[]))
-                        .size(FONT_BODY)
+                        .size(head_size)
                         .strong()
-                        .color(p.text_secondary),
+                        .color(hc.title),
                 );
                 ui.label(
-                    RichText::new(format!("{covered_n} / {selected_n}"))
+                    RichText::new(covered_n.to_string())
                         .monospace()
                         .strong()
-                        .size(FONT_TITLE)
-                        .color(p.accent),
+                        .size(num_size)
+                        .color(hc.title),
+                );
+                ui.label(RichText::new("/").size(head_size).color(hc.slash));
+                ui.label(
+                    RichText::new(selected_n.to_string())
+                        .monospace()
+                        .strong()
+                        .size(den_size)
+                        .color(hc.title),
                 );
                 ui.label(
                     RichText::new(translate(locale, "gui.overview.hero.targets_unit", &[]))
-                        .size(FONT_META)
-                        .color(p.text_secondary),
+                        .size(head_size)
+                        .strong()
+                        .color(hc.title),
                 );
+            });
+
+            ui.add_space(4.0);
+
+            // 第 3 行：可点击来源/跳过胶囊（L7）
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
                 let fresh_lbl =
                     translate(locale, "gui.overview.hero.fresh", &[&fresh_n.to_string()]);
-                if render_pill(ui, &fresh_lbl, p.accent, p.accent_soft, p.accent).clicked() {
+                if hero_note_button(ui, &fresh_lbl, hc.pill_fresh_fg).clicked() {
                     actions.push(UiAction::JumpToServiceBucket(ServiceFilterBucket::All));
                 }
                 if inherited_n > 0 {
+                    ui.label(RichText::new("|").size(12.0).color(hc.divider));
                     let inh_lbl = translate(
                         locale,
                         "gui.overview.hero.inherited",
                         &[&inherited_n.to_string()],
                     );
-                    if render_pill(ui, &inh_lbl, p.info_fg, p.info_bg, p.info_fg).clicked() {
+                    if hero_note_button(ui, &inh_lbl, hc.pill_inherited_fg).clicked() {
                         actions.push(UiAction::JumpToServiceBucket(ServiceFilterBucket::All));
                     }
                 }
                 if skipped_n > 0 {
+                    ui.label(RichText::new("|").size(12.0).color(hc.divider));
                     let skip_lbl = translate(
                         locale,
                         "gui.overview.hero.skipped",
                         &[&skipped_n.to_string()],
                     );
-                    if render_pill(ui, &skip_lbl, p.warning_fg, p.warning_bg, p.warning_fg)
-                        .clicked()
-                    {
+                    if hero_note_button(ui, &skip_lbl, hc.pill_skipped_fg).clicked() {
                         actions.push(UiAction::JumpToServiceBucket(
                             ServiceFilterBucket::IdleOrSkipped,
                         ));
                     }
                 }
             });
+
+            ui.add_space(if compact { 8.0 } else { 10.0 });
+
+            // 第 4 行：主行动 CTA（「开始检测」+「自选目标」+「我的授权版」）
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 6.0);
+                if props.show_start_cta {
+                    let cta_label = if props.pending {
+                        translate(locale, "gui.action.checking", &[])
+                    } else {
+                        translate(locale, "gui.action.start_check", &[])
+                    };
+                    if hero_primary_button(ui, &cta_label, !props.pending).clicked() {
+                        actions.push(props.scope_action.clone());
+                    }
+                }
+                if hero_glass_button(
+                    ui,
+                    &translate(locale, "gui.overview.hero.choose_targets", &[]),
+                )
+                .clicked()
+                {
+                    actions.push(UiAction::ToggleCatalogDrawer);
+                }
+                if let Some(auth_lbl) = &props.authorized_badge {
+                    if hero_glass_button(ui, auth_lbl).clicked() {
+                        actions.push(UiAction::OpenDefaultBundleModal);
+                    }
+                }
+            });
+        } else {
+            // 空闲态英雄卡（保持紧凑，不重复主 CTA，让下方检测范围与分组列表首屏完整可见）
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                icon(ui, IconKind::Globe, 14.0, hc.status_icon);
+                ui.label(
+                    RichText::new(translate(locale, "gui.overview.hero.idle_title", &[]))
+                        .size(if compact { 18.0 } else { 20.0 })
+                        .strong()
+                        .color(hc.title),
+                );
+                ui.label(RichText::new("|").size(12.0).color(hc.divider));
+                ui.label(
+                    RichText::new(translate(locale, "gui.overview.hero.live_zero", &[]))
+                        .size(12.0)
+                        .strong()
+                        .color(hc.status_fg),
+                );
+            });
             ui.add_space(2.0);
             ui.add(
                 egui::Label::new(
-                    RichText::new(translate(locale, "gui.overview.hero.decorative_note", &[]))
-                        .size(11.0)
-                        .color(p.text_muted),
+                    RichText::new(translate(locale, "gui.overview.hero.idle_desc", &[]))
+                        .size(12.5)
+                        .color(hc.subtitle),
                 )
                 .wrap(),
             );
-        });
+        }
 
-    // 右侧示意经纬弧线与节点（纯装饰矢量，严格裁剪在英雄卡实际边界内，不代表真实出口或路由）
-    let card_rect = resp.response.rect;
-    if card_rect.width() >= 560.0 {
-        let painter = ui.painter().with_clip_rect(card_rect.shrink(1.0));
-        let cx = card_rect.right() - 56.0;
-        let cy = card_rect.center().y;
-        let r = (card_rect.height() * 0.40).clamp(16.0, 24.0);
-        painter.circle_stroke(pos2(cx, cy), r, Stroke::new(1.0_f32, arc_color));
-        painter.circle_stroke(pos2(cx, cy), r * 0.60, Stroke::new(1.0_f32, arc_color));
-        let pts = [
-            pos2(cx - r * 0.72, cy - r * 0.25),
-            pos2(cx - r * 0.12, cy - r * 0.62),
-            pos2(cx + r * 0.52, cy - r * 0.18),
-            pos2(cx + r * 0.22, cy + r * 0.48),
-        ];
-        for pair in [(0, 1), (1, 2), (2, 3), (0, 2)] {
-            painter.line_segment([pts[pair.0], pts[pair.1]], Stroke::new(1.0_f32, arc_color));
-        }
-        for pt in pts {
-            painter.circle_filled(pt, 2.2, node_color);
-        }
+        // 底行装饰声明（红线：始终可见，禁止误解为真实路由或出口位置；正常流式排布避免与 CTA 重叠）
+        ui.add_space(if has_run { 8.0 } else { 4.0 });
+        ui.add(
+            egui::Label::new(
+                RichText::new(translate(locale, "gui.overview.hero.decorative_note", &[]))
+                    .size(11.0)
+                    .color(hc.disclaimer),
+            )
+            .wrap(),
+        );
+    });
+
+    // 右下角磨砂浮窗按钮：「覆盖明细 ›」（与原型 `.coverage-float` 一致）
+    if has_run && !compact {
+        let cov_rect = Rect::from_min_max(
+            pos2(card_rect.right() - 122.0, card_rect.bottom() - 46.0),
+            pos2(card_rect.right() - 18.0, card_rect.bottom() - 14.0),
+        );
+        ui.allocate_new_ui(UiBuilder::new().max_rect(cov_rect), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let lbl = format!(
+                    "{} →",
+                    translate(locale, "gui.overview.hero.coverage_detail", &[])
+                );
+                if hero_glass_button(ui, &lbl).clicked() {
+                    actions.push(UiAction::SwitchTab(ActiveTab::Coverage));
+                }
+            });
+        });
     }
+}
+
+fn hero_note_button(ui: &mut Ui, label: &str, fg: Color32) -> egui::Response {
+    let hc = HERO_COLORS;
+    ui.add(
+        egui::Button::new(RichText::new(label).size(12.5).strong().color(fg))
+            .fill(hc.glass_bg)
+            .stroke(Stroke::new(1.0_f32, hc.glass_border))
+            .rounding(Rounding::same(99.0))
+            .min_size(vec2(0.0, 24.0)),
+    )
+}
+
+fn hero_primary_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
+    let hc = HERO_COLORS;
+    let fill = if enabled { hc.primary_bg } else { hc.glass_bg };
+    let resp = ui.add_enabled(
+        enabled,
+        egui::Button::new(
+            RichText::new(label)
+                .size(14.0)
+                .strong()
+                .color(hc.primary_fg),
+        )
+        .fill(fill)
+        .stroke(Stroke::new(1.0_f32, hc.primary_border))
+        .rounding(Rounding::same(10.0))
+        .min_size(vec2(108.0, 36.0)),
+    );
+    if enabled && resp.hovered() {
+        ui.painter().rect_stroke(
+            resp.rect,
+            Rounding::same(10.0),
+            Stroke::new(1.5_f32, hc.primary_hover),
+        );
+    }
+    resp
+}
+
+fn hero_glass_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let hc = HERO_COLORS;
+    let resp = ui.add(
+        egui::Button::new(RichText::new(label).size(13.0).strong().color(hc.glass_fg))
+            .fill(hc.glass_bg)
+            .stroke(Stroke::new(1.0_f32, hc.glass_border))
+            .rounding(Rounding::same(10.0))
+            .min_size(vec2(0.0, 34.0)),
+    );
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(resp.rect, Rounding::same(10.0), hc.glass_hover);
+    }
+    resp
 }
 
 /// 判定分布环图 + 双栈链路 + 最新运行卡片（与 `Parallaxe_Box_Desktop.html` 诊断总览对齐）。

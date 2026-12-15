@@ -180,6 +180,8 @@ pub struct ParallaxeGuiApp {
     finder_query: String,
     /// beta3 G5：总览页「服务观测」卡片子页签状态。
     overview_service_tab: overview_normal::OverviewServiceTab,
+    /// beta3 返工 A：尊重减少动效偏好（开启后关闭地球流光与页面淡入，保留静态展示）。
+    reduced_motion: bool,
     draft: Option<PlanDraft>,
     show_ip: bool,
     address_rows: String,
@@ -336,6 +338,7 @@ impl ParallaxeGuiApp {
             finder_open: false,
             finder_query: String::new(),
             overview_service_tab: overview_normal::OverviewServiceTab::default(),
+            reduced_motion: false,
             draft: None,
             show_ip: false,
             address_rows: String::new(),
@@ -1074,6 +1077,15 @@ impl ParallaxeGuiApp {
     }
 
     /// 返回用户选择的主题模式（System / Dark / Light）。
+    /// beta3 返工 A：读取/切换减少界面动画偏好（默认 false）。
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion
+    }
+
+    pub fn set_reduced_motion(&mut self, reduced: bool) {
+        self.reduced_motion = reduced;
+    }
+
     pub fn theme_mode(&self) -> ThemeMode {
         self.theme
     }
@@ -1818,6 +1830,10 @@ impl ParallaxeGuiApp {
                         }
                     }
                 }
+                UiAction::OpenDefaultBundleModal => {
+                    self.default_bundle.reset_for_open();
+                    ctx.request_repaint();
+                }
                 UiAction::ConfirmDefaultBundleAuth { permanent, indices } => {
                     self.confirm_default_bundle(permanent, &indices);
                 }
@@ -2395,6 +2411,9 @@ impl ParallaxeGuiApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
+                        let hero_owns_cta = self.active_tab == ActiveTab::Overview
+                            && self.density == DensityMode::Normal
+                            && self.state.active_run().is_some();
                         let show_cta = self.active_tab == ActiveTab::Overview
                             && !self.explain_drawer_open
                             && !self.catalog_drawer_open;
@@ -2423,7 +2442,7 @@ impl ParallaxeGuiApp {
                             );
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if show_cta {
+                            if show_cta && !hero_owns_cta {
                                 let cta_label = if self.pending {
                                     translate(locale, "gui.action.checking", &[])
                                 } else {
@@ -2460,6 +2479,7 @@ impl ParallaxeGuiApp {
         }
         if spec.show_bottom_nav
             && self.active_tab == ActiveTab::Overview
+            && !(self.density == DensityMode::Normal && self.state.active_run().is_some())
             && !self.explain_drawer_open
             && !self.catalog_drawer_open
         {
@@ -3692,7 +3712,45 @@ impl ParallaxeGuiApp {
             ActiveTab::Overview | ActiveTab::Services => {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 settings_plugins::render_plugin_suggestions_strip(ui, &self.plugin_host, p, locale);
-                if self.active_tab == ActiveTab::Overview {
+                let run_exists = self.state.active_run().is_some();
+                if self.active_tab == ActiveTab::Overview && self.density == DensityMode::Normal {
+                    let run_index = self
+                        .state
+                        .active_run_id
+                        .as_deref()
+                        .and_then(|id| self.state.run_order.iter().position(|x| x == id))
+                        .map(|idx| idx + 1);
+                    let auth_badge = Some(if locale == Locale::EnUs {
+                        format!(
+                            "My Authorized Edition · {}",
+                            self.default_bundle.item_count()
+                        )
+                    } else {
+                        format!("我的授权版 · {} 项", self.default_bundle.item_count())
+                    });
+                    overview_normal::hero_banner(
+                        ui,
+                        overview_normal::HeroBannerProps {
+                            run: self.state.active_run(),
+                            run_index,
+                            scope_action: check_panel::active_scope_run_action(
+                                self.scope_mode,
+                                &self.selected_profile,
+                                &self.checked_targets,
+                            ),
+                            show_start_cta: run_exists,
+                            pending: self.pending,
+                            animate: !self.reduced_motion,
+                            authorized_badge: if run_exists { auth_badge } else { None },
+                        },
+                        locale,
+                        actions,
+                    );
+                    ui.add_space(SPACE_4);
+                }
+                if self.active_tab == ActiveTab::Overview
+                    && (!run_exists || self.density == DensityMode::Minimal)
+                {
                     let check_outcome = check_panel::render_check_card(
                         ui,
                         &self.registry,
@@ -3734,17 +3792,6 @@ impl ParallaxeGuiApp {
                     );
                 } else {
                     if self.active_tab == ActiveTab::Overview {
-                        if let Some(r) = run {
-                            overview_normal::hero_banner(
-                                ui,
-                                p,
-                                r,
-                                effective_theme,
-                                locale,
-                                actions,
-                            );
-                            ui.add_space(SPACE_3);
-                        }
                         overview_normal::metrics(ui, p, run, locale, spec.summary_columns);
                         ui.add_space(SPACE_4);
                     }
@@ -4086,6 +4133,19 @@ impl ParallaxeGuiApp {
                     ui.add_space(SPACE_1);
                     ui.colored_label(p.ok_fg, msg);
                 }
+                ui.add_space(SPACE_2);
+                ui.checkbox(
+                    &mut self.reduced_motion,
+                    translate(locale, "gui.settings.reduced_motion", &[]),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(translate(locale, "gui.settings.reduced_motion_desc", &[]))
+                            .size(FONT_META)
+                            .color(p.text_muted),
+                    )
+                    .wrap(),
+                );
             });
             ui.add_space(SPACE_4);
             return;

@@ -68,6 +68,8 @@ pub enum UiAction {
     RunLinkResolve(Vec<String>),
     /// 运行「我的授权版」独立范围（默认规则包更换后的 user.* 目标）。
     RunAuthorizedBundledTargets,
+    /// 打开「我的授权版」默认规则包弹窗。
+    OpenDefaultBundleModal,
     /// 确认默认规则包专属授权（批量更换 + 仅本次/永久）。
     ConfirmDefaultBundleAuth {
         permanent: bool,

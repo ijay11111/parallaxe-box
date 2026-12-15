@@ -25,6 +25,7 @@ use parallaxe_core::Locale;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::hero_globe::{paint_hero_sky_and_globe, HERO_COLORS};
 use crate::plugin_ui::{
     render_plugin_page, PluginUiPalette, EMBEDDED_THIRD_PARTY_PLUGINS_MD, THIRD_PARTY_PLUGINS_URL,
 };
@@ -589,6 +590,79 @@ impl eframe::App for WebApp {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                    // Hero Banner（与桌面端/原型对齐：渐变夜空 + 3D 发光点阵地球，纯离线零发包）
+                    let hero_h = if narrow { 148.0 } else { 176.0 };
+                    let (hero_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), hero_h),
+                        egui::Sense::hover(),
+                    );
+                    paint_hero_sky_and_globe(ui, hero_rect, true, 16.0);
+                    let hc = HERO_COLORS;
+                    let pad = if narrow { 14.0 } else { 24.0 };
+                    let copy_rect = egui::Rect::from_min_max(
+                        egui::pos2(hero_rect.left() + pad, hero_rect.top() + pad * 0.8),
+                        egui::pos2(
+                            (hero_rect.left()
+                                + hero_rect.width() * if narrow { 0.94 } else { 0.62 })
+                            .min(hero_rect.right() - pad),
+                            hero_rect.bottom() - 10.0,
+                        ),
+                    );
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(copy_rect), |ui| {
+                        ui.set_clip_rect(hero_rect.shrink(1.0));
+                        let covered = self.report.coverage.covered.len();
+                        let selected = self.report.coverage.selected_count;
+                        ui.label(
+                            RichText::new(match self.locale {
+                                Locale::ZhCn => "Web / WASM · 纯离线只读 · 真实请求 0",
+                                Locale::EnUs => "Web / WASM · Offline Read-Only · 0 Live Requests",
+                            })
+                            .size(12.0)
+                            .strong()
+                            .color(hc.status_fg),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(match self.locale {
+                                Locale::ZhCn => format!("已覆盖 {covered} / {selected} 项目标"),
+                                Locale::EnUs => format!("Covered {covered} / {selected} targets"),
+                            })
+                            .size(if narrow { 20.0 } else { 26.0 })
+                            .strong()
+                            .color(hc.title),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(match self.locale {
+                                    Locale::ZhCn => {
+                                        "放入或粘贴桌面端 JSON 报告离线解读，也可回放内置样本。"
+                                    }
+                                    Locale::EnUs => {
+                                        "Drop or paste a desktop JSON report offline, or replay a built-in fixture."
+                                    }
+                                })
+                                .size(12.5)
+                                .color(hc.subtitle),
+                            )
+                            .wrap(),
+                        );
+                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(translate(
+                                        self.locale,
+                                        "gui.overview.hero.decorative_note",
+                                        &[],
+                                    ))
+                                    .size(11.0)
+                                    .color(hc.disclaimer),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                    ui.add_space(12.0);
                     // Card 1: 离线解释与报告导出
                     card_frame().show(ui, |ui| {
                         ui.set_width(card_inner_w);
