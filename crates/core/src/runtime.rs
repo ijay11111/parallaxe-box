@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use tokio::time::Instant;
 
 use time::OffsetDateTime;
 
@@ -17,7 +17,7 @@ use crate::contracts::{
 use crate::events::EventLog;
 use crate::fixtures;
 use crate::network::{self, PathDiagnostic};
-use crate::probe::{self, FetchOutcome, FetchRequest, Transport};
+use crate::probe::{self, FetchOutcome, FetchRequest, StopCause, Transport};
 use crate::reports;
 use crate::signals::{self, Sample};
 #[cfg(not(target_arch = "wasm32"))]
@@ -715,10 +715,37 @@ pub async fn run_check_streaming(
     let mut reasons: HashMap<String, String> = skipped.iter().cloned().collect();
     let mut log = EventLog::with_sink(&run_id, false, now, event_tx);
     let interface_unsupported = path.bind_status == BindStatus::Unsupported;
-    // beta2 C3：缺少传输端口必须在 RunStarted 之前拒绝，避免发出无终态事件流。
-    if !interface_unsupported && !admitted_ids.is_empty() && transport.is_none() {
-        return Err(ConfigError::field("check", "缺少传输端口"));
-    }
+    // Resolve every fallible input before accepting the run. Keep the catalog
+    // references for ordered settlement even if a worker never produces a sample.
+    let admitted = admitted_ids
+        .iter()
+        .map(|id| {
+            registry
+                .get(id)
+                .ok_or_else(|| ConfigError::field("check", "准入目录不一致"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let work = if admitted.is_empty() {
+        None
+    } else {
+        let transport = transport.ok_or_else(|| ConfigError::field("check", "缺少传输端口"))?;
+        let requested_family = match path.requested_family {
+            RequestedFamily::V4 => AttemptFamily::V4,
+            RequestedFamily::V6 => AttemptFamily::V6,
+            RequestedFamily::Auto => AttemptFamily::Auto,
+        };
+        let requests = admitted
+            .iter()
+            .map(|target| {
+                let (protocol, airport) = transport.binding(target.id());
+                (
+                    request_for(target, requested_family, protocol, &budget),
+                    airport,
+                )
+            })
+            .collect();
+        Some((transport, requests))
+    };
     // beta2 C3：到这一步运行已被受理（准入、预算与传输端口均通过），才发 RunStarted。
     log.run_started(
         "ONLINE",
@@ -734,11 +761,9 @@ pub async fn run_check_streaming(
         &run_id,
         Mode::Online,
     );
-    report.wall_duration_ms = started.elapsed().as_millis() as u64;
-
+    let mut cancelled_at = None;
     let mut results: Vec<ResultRecord> = Vec::new();
     let mut covered: HashMap<String, Covered> = HashMap::new();
-    let mut network_request_count = 0u64;
     let mut termination = Termination::Complete;
 
     if interface_unsupported {
@@ -755,46 +780,21 @@ pub async fn run_check_streaming(
                 results.push(res);
             }
         }
-    } else if !admitted_ids.is_empty() {
-        let Some(transport) = transport else {
-            return Err(ConfigError::field("check", "缺少传输端口"));
-        };
-        let requested_family = match path.requested_family {
-            RequestedFamily::V4 => AttemptFamily::V4,
-            RequestedFamily::V6 => AttemptFamily::V6,
-            RequestedFamily::Auto => AttemptFamily::Auto,
-        };
-        let mut requests = Vec::new();
-        for id in &admitted_ids {
-            let target = registry
-                .get(id)
-                .ok_or_else(|| ConfigError::field("check", "准入目录不一致"))?;
-            let request = request_for(target, requested_family, transport.binding(id).0, &budget);
-            requests.push(request);
-        }
-        let cancel_requested = *cancel_rx.borrow();
+    } else if let Some((transport, requests)) = work {
         let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut finished_results: HashMap<String, ResultRecord> = HashMap::new();
-        let observed_at_str = crate::state::format_time(now);
 
         let batch_fut = probe::run_batch_checked(
             transport,
             requests,
             budget,
-            cancel_rx.clone(),
+            cancel_rx,
             options.qos_control.clone().unwrap_or_default(),
             Some(progress_tx),
         );
-        tokio::pin!(batch_fut);
-
-        // beta2 C1：实时消费 BatchEvent，任务真正开始时发 TargetStarted，
-        // 快目标完成时立刻发 EvidenceObserved + TargetFinished，不再等整批结束。
-        let handle_batch_event =
-            |event: probe::BatchEvent,
-             log: &mut EventLog,
-             finished_results: &mut HashMap<String, ResultRecord>,
-             covered: &mut HashMap<String, Covered>,
-             network_request_count: &mut u64| {
+        // Drain through sender close, including events queued before a JoinError.
+        let drain = async {
+            while let Some(event) = progress_rx.recv().await {
                 match event {
                     probe::BatchEvent::Started { targets } => {
                         for id in targets {
@@ -805,8 +805,12 @@ pub async fn run_check_streaming(
                         targets,
                         outcome,
                         markers: qos_markers,
+                        observed_at,
+                        timing,
                     } => {
+                        let observed_at_str = crate::state::format_time(observed_at);
                         for (id, is_owner) in targets {
+                            let parse_start = Instant::now();
                             let Some(target) = registry.get(&id) else {
                                 continue;
                             };
@@ -833,7 +837,7 @@ pub async fn run_check_streaming(
                                 path: &path,
                                 path_diagnostic: diagnostic,
                                 fixture: false,
-                                now,
+                                now: observed_at,
                                 store: store.as_ref(),
                                 expectation: expectation.as_ref(),
                                 capability_unsupported: None,
@@ -846,79 +850,47 @@ pub async fn run_check_streaming(
                                 result.risk_signal.markers.push(marker);
                             }
                             result.risk_signal.markers.extend(qos_markers.clone());
+                            result.duration_ms = timing.transfer_ms;
                             attach_user_audit(registry, target, &mut result);
+                            let parse_ms = parse_start.elapsed().as_millis() as u64;
                             for item in &result.evidence {
                                 log.evidence_observed(&id, item);
-                            }
-                            if network {
-                                *network_request_count += per_target_outcome.request_count;
                             }
                             covered.insert(
                                 id.clone(),
                                 verdict::covered(&result, per_target_outcome.http_received()),
                             );
-                            log.target_finished(&result);
+                            log.target_finished_timed(&result, timing.queue_ms, parse_ms);
                             finished_results.insert(id, result);
                         }
                     }
                 }
-            };
-
-        let batch = loop {
-            tokio::select! {
-                biased;
-                maybe_ev = progress_rx.recv() => {
-                    if let Some(ev) = maybe_ev {
-                        handle_batch_event(
-                            ev,
-                            &mut log,
-                            &mut finished_results,
-                            &mut covered,
-                            &mut network_request_count,
-                        );
-                    }
-                }
-                res = &mut batch_fut => {
-                    break res?;
-                }
             }
         };
-        while let Ok(ev) = progress_rx.try_recv() {
-            handle_batch_event(
-                ev,
-                &mut log,
-                &mut finished_results,
-                &mut covered,
-                &mut network_request_count,
-            );
-        }
-
+        let (batch, ()) = tokio::join!(batch_fut, drain);
         report.transport_ledger = batch.transport_ledger;
-        let timed_out = batch.timed_out;
-        let stopped_for_http = batch.stopped_for_http;
-        if cancel_requested || *cancel_rx.borrow() {
-            termination = Termination::Cancelled;
-        } else if timed_out {
-            termination = Termination::GlobalTimeout;
-        } else if stopped_for_http {
-            termination = Termination::Partial;
+        let failure = reason::TRANSPORT_TASK_FAILED;
+        let missing_reason;
+        (termination, missing_reason) = match batch.stop {
+            Some((StopCause::Cancelled, at)) => {
+                cancelled_at = Some(at);
+                (Termination::Cancelled, reason::CANCELLED)
+            }
+            Some((StopCause::Timeout, _)) => (Termination::GlobalTimeout, reason::GLOBAL_TIMEOUT),
+            Some((StopCause::Http(_), _)) => (Termination::Partial, reason::QOS_HTTP_STOP),
+            Some((StopCause::Failed, _)) => (Termination::Failed, failure),
+            None if finished_results.len() != admitted.len() => (Termination::Failed, failure),
+            None => (Termination::Complete, reason::INCONCLUSIVE),
+        };
+        if batch.worker_failed || termination == Termination::Failed {
+            log.error("global", failure, "传输任务异常结束", false, None);
         }
-        // 最终报告沿用确定性目录顺序，并对未完成项如实记账（已发起中断 vs 排队中取消）。
-        for id in &admitted_ids {
+        for target in admitted {
+            let id = target.id();
             if let Some(result) = finished_results.remove(id) {
                 results.push(result);
                 continue;
             }
-            let target = registry
-                .get(id)
-                .ok_or_else(|| ConfigError::field("check", format!("未知目标 {id}")))?;
-            let missing_reason = if stopped_for_http {
-                reason::QOS_HTTP_STOP
-            } else if termination == Termination::GlobalTimeout {
-                reason::GLOBAL_TIMEOUT
-            } else {
-                reason::CANCELLED
-            };
             let mut result = empty_result(
                 target,
                 &path,
@@ -926,21 +898,20 @@ pub async fn run_check_streaming(
                 missing_reason,
                 missing_reason,
             );
+            let timing = batch.interrupted.get(id).copied().unwrap_or_default();
+            result.duration_ms = timing.transfer_ms;
             // Interrupted owners retain the exact submissions, including a pending hop.
             // A queued target, a DNS lookup and a follower each contribute zero.
-            if let Some(entry) = report.transport_ledger.iter().find(|e| e.owner == *id) {
+            if let Some(entry) = report.transport_ledger.iter().find(|e| e.owner == id) {
                 result.request_count = entry.submissions();
-                if network {
-                    network_request_count += result.request_count;
-                }
             }
             result.expectation = expectation
                 .as_ref()
                 .map(crate::verdict::expectation_for_empty);
             attach_user_audit(registry, target, &mut result);
-            reasons.insert(id.clone(), missing_reason.to_string());
+            reasons.insert(id.to_owned(), missing_reason.to_string());
             // beta2 C1：未开始排队的任务绝不伪造 TargetStarted，仅发出终态 TargetFinished。
-            log.target_finished(&result);
+            log.target_finished_timed(&result, timing.queue_ms, 0);
             results.push(result);
         }
     }
@@ -951,21 +922,29 @@ pub async fn run_check_streaming(
     }
     report.results = results;
     report.coverage = build_coverage(registry, &selected, &covered, &reasons);
-    report.network_request_count = network_request_count;
+    if network {
+        report.network_request_count = report.results.iter().map(|r| r.request_count).sum();
+    }
     report.simulated_request_count = 0;
     report.termination = termination;
     report.wall_duration_ms = started.elapsed().as_millis() as u64;
+    Ok(finish_run(log, report, cancelled_at))
+}
+
+// Consuming the single writer prevents a second terminal event or late evidence.
+fn finish_run(mut log: EventLog, mut report: Report, cancelled_at: Option<Instant>) -> RunOutput {
     report.exit_code = reports::aggregate_report(&report);
     log.coverage_updated(&report.coverage);
-    if termination == Termination::Cancelled {
-        log.run_cancelled(&report);
+    if report.termination == Termination::Cancelled {
+        let wait_ms = cancelled_at.map_or(0, |at| at.elapsed().as_millis() as u64);
+        log.run_cancelled_after(&report, wait_ms);
     } else {
         log.run_finished(&report);
     }
-    Ok(RunOutput {
+    RunOutput {
         report,
         events: log.into_events(),
-    })
+    }
 }
 
 /// 使用指定时刻回放合成样本。无需系统时钟、Tokio 运行时或网络权限。
@@ -1085,13 +1064,7 @@ fn run_fixture(
     report.network_request_count = 0;
     report.termination = Termination::Complete;
     report.wall_duration_ms = elapsed_ms();
-    report.exit_code = reports::aggregate_report(&report);
-    log.coverage_updated(&report.coverage);
-    log.run_finished(&report);
-    Ok(RunOutput {
-        report,
-        events: log.into_events(),
-    })
+    Ok(finish_run(log, report, None))
 }
 
 /// 只读解释：静态目录 + 绑定规则；不补探。
@@ -1347,13 +1320,7 @@ pub async fn run_user_import_offline_preview(
     report.network_request_count = 0;
     report.termination = Termination::Complete;
     report.wall_duration_ms = started.elapsed().as_millis() as u64;
-    report.exit_code = reports::aggregate_report(&report);
-    log.coverage_updated(&report.coverage);
-    log.run_finished(&report);
-    Ok(RunOutput {
-        report,
-        events: log.into_events(),
-    })
+    Ok(finish_run(log, report, None))
 }
 
 fn synthesize_preview_sample_for_target(registry: &Registry, target: &Target) -> Sample {

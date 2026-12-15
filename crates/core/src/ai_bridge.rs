@@ -397,10 +397,13 @@ impl BridgeResult {
     pub fn completed(request: &BridgeRequest, report: Report, autonomous: bool) -> Self {
         let report = sanitize_report(report);
         let termination = report.termination;
-        let status = if termination == crate::contracts::Termination::Complete {
-            ResultStatus::Completed
-        } else {
-            ResultStatus::Partial
+        use crate::contracts::Termination;
+        let status = match termination {
+            Termination::Complete => ResultStatus::Completed,
+            Termination::Failed => ResultStatus::Failed,
+            Termination::Cancelled | Termination::GlobalTimeout | Termination::Partial => {
+                ResultStatus::Partial
+            }
         };
         Self {
             schema: RESULT_SCHEMA.to_string(),

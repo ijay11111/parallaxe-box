@@ -819,6 +819,7 @@ pub mod reason {
     pub const CAPTCHA_CHALLENGE: &str = "CAPTCHA_CHALLENGE";
     pub const DENIED_OR_AUTH: &str = "DENIED_OR_AUTH";
     pub const RATE_LIMITED: &str = "RATE_LIMITED";
+    pub const TRANSPORT_TASK_FAILED: &str = "TRANSPORT_TASK_FAILED";
     pub const QOS_HTTP_STOP: &str = "QOS_HTTP_403_429_STOP";
     pub const CHALLENGE_PAGE: &str = "CHALLENGE_PAGE";
     pub const TRUNCATED: &str = "TRUNCATED";

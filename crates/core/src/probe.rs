@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch, Semaphore};
@@ -132,17 +132,80 @@ impl FetchOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopCause {
+    Cancelled,
+    Timeout,
+    Http(usize),
+    Failed,
+}
+
+/// All workers publish their starts and the first stop through the same lock.
+/// The watch channel wakes workers waiting on a slot, a permit, or a response.
+struct DispatchGate {
+    stopped: watch::Sender<Option<(StopCause, Instant)>>,
+    cancel: watch::Receiver<bool>,
+    deadline: Instant,
+}
+
+impl DispatchGate {
+    fn enter(&self, cause: Option<StopCause>, on_start: impl FnOnce()) -> bool {
+        let mut started = false;
+        self.stopped.send_if_modified(|state| {
+            if state.is_some() {
+                return false;
+            }
+            let now = Instant::now();
+            let cause = if *self.cancel.borrow() {
+                Some(StopCause::Cancelled)
+            } else if now >= self.deadline {
+                Some(StopCause::Timeout)
+            } else {
+                cause
+            };
+            if let Some(reason) = cause {
+                *state = Some((reason, now));
+                true
+            } else {
+                on_start();
+                started = true;
+                false
+            }
+        });
+        started
+    }
+
+    fn stop(&self, cause: StopCause) {
+        self.enter(Some(cause), || {});
+    }
+}
+
+// Close before a panicking worker releases its permits. JoinError is still
+// collected below, without copying the panic payload into the event stream.
+struct WorkerGuard<'a>(&'a DispatchGate);
+impl Drop for WorkerGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.stop(StopCause::Failed);
+        }
+    }
+}
+
 /// Lives outside the fetch future so dropping it cannot erase partial progress.
 /// No URL, address, body or credentials are retained.
 pub struct TransportProgress {
     start: Instant,
     entry: Mutex<TransportLedgerEntry>,
+    batch: Option<(Arc<DispatchGate>, usize)>,
+    dispatched: OnceLock<Instant>,
 }
 
 impl TransportProgress {
     fn new(owner: String, start: Instant) -> Self {
         Self {
             start,
+            batch: None,
+            dispatched: OnceLock::new(),
             entry: Mutex::new(TransportLedgerEntry {
                 owner,
                 dns_lookups: 0,
@@ -165,11 +228,78 @@ impl TransportProgress {
         });
     }
 
+    /// Recheck at each real submission, including redirects and address-family
+    /// fallback. A worker may have been resolving when a peer stopped the run.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn submit_if_open(&self, family: AttemptFamily, hop: u32) -> bool {
+        let record = || self.submitted(family, hop);
+        if let Some((gate, _)) = &self.batch {
+            gate.enter(None, record)
+        } else {
+            record();
+            true
+        }
+    }
+
     pub fn headers(&self, status: u16) {
+        let headers_ms = self.start.elapsed().as_millis() as u64;
+        if matches!(status, 403 | 429) {
+            if let Some((gate, index)) = &self.batch {
+                gate.stop(StopCause::Http(*index));
+            }
+        }
         if let Some(exchange) = self.entry.lock().unwrap().exchanges.last_mut() {
-            exchange.headers_ms = Some(self.start.elapsed().as_millis() as u64);
+            exchange.headers_ms = Some(headers_ms);
             exchange.status = Some(status);
         }
+    }
+
+    fn timing(&self, end: Instant) -> TransferTiming {
+        let dispatched = self.dispatched.get().copied().unwrap_or(end);
+        TransferTiming {
+            queue_ms: dispatched.saturating_duration_since(self.start).as_millis() as u64,
+            transfer_ms: end.saturating_duration_since(dispatched).as_millis() as u64,
+        }
+    }
+
+    /// A later cancellation/deadline can interrupt the triggering body. Recover
+    /// only observed headers, never a synthetic body or unobserved HTTP status.
+    fn interrupted_http_stop(&self) -> Option<FetchOutcome> {
+        let entry = self.entry.lock().unwrap();
+        let status = entry
+            .exchanges
+            .last()?
+            .status
+            .filter(|s| matches!(s, 403 | 429))?;
+        let attempts = entry
+            .exchanges
+            .iter()
+            .filter_map(|hop| {
+                Some(Attempt {
+                    family: hop.family,
+                    phase: "HTTP_RESPONSE".into(),
+                    connect_ms: None,
+                    first_byte_ms: Some(hop.headers_ms?.saturating_sub(hop.submitted_ms)),
+                    http_status: Some(hop.status?),
+                    fallback: entry.exchanges[0].family != hop.family,
+                    request_sent: true,
+                })
+            })
+            .collect();
+        Some(FetchOutcome {
+            destination: Default::default(),
+            status: Some(status),
+            content_type: None,
+            location: None,
+            body: Vec::new(),
+            complete: false,
+            truncated: true,
+            attempts,
+            request_count: entry.submissions(),
+            error: None,
+            observed_family: None,
+            redirect_hops: Vec::new(),
+        })
     }
 }
 
@@ -473,7 +603,12 @@ impl HttpTransport {
                         stage: "HTTP",
                     });
                 }
-                progress.submitted(family, hop);
+                if !progress.submit_if_open(family, hop) {
+                    return Err(TransportError {
+                        kind: TransportErrorKind::Other,
+                        stage: "STOPPED",
+                    });
+                }
                 let mut response = client
                     .get(&current_url)
                     .timeout(remaining)
@@ -832,6 +967,12 @@ impl QosControl {
         finding.markers
     }
 }
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TransferTiming {
+    pub queue_ms: u64,
+    pub transfer_ms: u64,
+}
+
 /// beta2 C1：批执行实时进度事件（只在任务真正获得并发槽开始执行与完成时发出）。
 pub(crate) enum BatchEvent {
     Started {
@@ -841,14 +982,16 @@ pub(crate) enum BatchEvent {
         targets: Vec<(String, bool)>,
         outcome: Box<FetchOutcome>,
         markers: Vec<String>,
+        observed_at: time::OffsetDateTime,
+        timing: TransferTiming,
     },
 }
 
 pub(crate) struct BatchOutcome {
     pub items: Vec<(String, FetchOutcome, Vec<String>)>,
-    pub timed_out: bool,
-    /// 任一请求返回 HTTP 403/429 后，批次立即停止启动新请求。
-    pub stopped_for_http: bool,
+    pub stop: Option<(StopCause, Instant)>,
+    pub worker_failed: bool,
+    pub interrupted: HashMap<String, TransferTiming>,
     pub transport_ledger: Vec<TransportLedgerEntry>,
 }
 
@@ -859,6 +1002,13 @@ pub async fn run_batch(
     budget: Budget,
     cancel: watch::Receiver<bool>,
 ) -> Vec<(String, FetchOutcome)> {
+    let requests = requests
+        .into_iter()
+        .map(|request| {
+            let (_, airport) = transport.binding(&request.target_id);
+            (request, airport)
+        })
+        .collect();
     run_batch_checked(
         transport,
         requests,
@@ -868,24 +1018,20 @@ pub async fn run_batch(
         None,
     )
     .await
-    .map(|batch| {
-        batch
-            .items
-            .into_iter()
-            .map(|(id, out, _)| (id, out))
-            .collect()
-    })
-    .unwrap_or_default()
+    .items
+    .into_iter()
+    .map(|(id, out, _)| (id, out))
+    .collect()
 }
 
 pub(crate) async fn run_batch_checked(
     transport: Arc<dyn Transport>,
-    requests: Vec<FetchRequest>,
+    requests: Vec<(FetchRequest, Option<String>)>,
     budget: Budget,
     cancel: watch::Receiver<bool>,
     qos: QosControl,
     progress_tx: Option<mpsc::UnboundedSender<BatchEvent>>,
-) -> Result<BatchOutcome, crate::targets::ConfigError> {
+) -> BatchOutcome {
     let global_limit = budget.max_concurrency.min(HARD_LIMITS.max_concurrency);
     let per_host = budget.per_host.min(HARD_LIMITS.per_host).min(global_limit);
     // beta2 B5：TCP 并发上限（`budget.tcp_concurrency`）实际约束执行端，与预览口径一致。
@@ -894,10 +1040,13 @@ pub(crate) async fn run_batch_checked(
         .min(HARD_LIMITS.max_tcp_concurrency)
         .min(global_limit);
     if per_host == 0 || tcp_limit == 0 {
-        return Err(crate::targets::ConfigError::field(
-            "budget",
-            "并发上限不能为零",
-        ));
+        return BatchOutcome {
+            items: Vec::new(),
+            stop: Some((StopCause::Failed, Instant::now())),
+            worker_failed: true,
+            interrupted: HashMap::new(),
+            transport_ledger: Vec::new(),
+        };
     }
     // run_timeout_ms = 0 表示"不限时"：只受单请求 request_timeout_ms 与 QoS 节奏约束。
     // 其它值仍受 HARD_LIMITS 上限守护，避免失控。
@@ -906,8 +1055,8 @@ pub(crate) async fn run_batch_checked(
     } else {
         Duration::from_millis(budget.run_timeout_ms.min(HARD_LIMITS.max_run_timeout_ms))
     };
-    let deadline = Instant::now() + run_budget;
     let start = Instant::now();
+    let deadline = start + run_budget;
     let global = Arc::new(Semaphore::new(global_limit as usize));
     let tcp_slot = Arc::new(Semaphore::new(tcp_limit as usize));
     let udp_slot = Arc::new(Semaphore::new(
@@ -915,15 +1064,18 @@ pub(crate) async fn run_batch_checked(
             .udp_quic_concurrency
             .clamp(1, HARD_LIMITS.max_udp_quic_concurrency) as usize,
     ));
-    let (http_stop_tx, http_stop_rx) = watch::channel(false);
+    let gate = Arc::new(DispatchGate {
+        stopped: watch::channel(None).0,
+        cancel: cancel.clone(),
+        deadline,
+    });
     let mut hosts = HashMap::new();
     let mut order = Vec::new();
     let mut seen = HashMap::new();
     let mut owner_requests = Vec::new();
     let mut airports = Vec::new();
     let mut group_members: HashMap<usize, Vec<(String, bool)>> = HashMap::new();
-    for request in requests {
-        let (_, airport) = transport.binding(&request.target_id);
+    for (request, airport) in requests {
         let key = (request.dedupe_key(), airport.clone());
         let next = seen.len();
         let index = *seen.entry(key).or_insert(next);
@@ -956,28 +1108,32 @@ pub(crate) async fn run_batch_checked(
         let udp_slot = Arc::clone(&udp_slot);
         let transport = Arc::clone(&transport);
         let mut cancel = cancel.clone();
-        let cancel_state = cancel.clone();
-        let http_stop_tx = http_stop_tx.clone();
-        let mut http_stop_wait = http_stop_rx.clone();
-        let http_stop_state = http_stop_rx.clone();
+        let gate = Arc::clone(&gate);
+        let mut stopped = gate.stopped.subscribe();
         let qos = qos.clone();
         let progress_tx = progress_tx.clone();
         let members = group_members.get(&index).cloned().unwrap_or_default();
-        let progress = Arc::new(TransportProgress::new(request.target_id.clone(), start));
+        let mut progress = TransportProgress::new(request.target_id.clone(), start);
+        progress.batch = Some((Arc::clone(&gate), index));
+        let progress = Arc::new(progress);
         progress_records.push(Arc::clone(&progress));
         tasks.spawn(async move {
             // 发送时刻由统一调度器分配；任务本身不 sleep 决定间隔。
             let slot = start + Duration::from_millis(offset_ms);
             tokio::select! {
                 biased;
-                _ = cancel.wait_for(|flag| *flag) => (index, None, false),
-                _ = http_stop_wait.wait_for(|flag| *flag) => (index, None, false),
-                _ = tokio::time::sleep_until(deadline) => (index, None, true),
+                Ok(_) = cancel.wait_for(|flag| *flag) => {
+                    gate.stop(StopCause::Cancelled);
+                    (index, None)
+                },
+                _ = tokio::time::sleep_until(deadline) => {
+                    gate.stop(StopCause::Timeout);
+                    (index, None)
+                },
+                // The trigger may finish its bounded body, even after all peers stop.
+                _ = stopped.wait_for(|s| s.is_some_and(|(cause, _)| cause != StopCause::Http(index))) => (index, None),
                 outcome = async {
                     tokio::time::sleep_until(slot).await;
-                    if *cancel_state.borrow() || *http_stop_state.borrow() {
-                        return None;
-                    }
                     let protocol = request.protocol;
                     let udp = protocol == ProbeProtocol::UdpQuic;
                     let _proto = if udp {
@@ -990,19 +1146,27 @@ pub(crate) async fn run_batch_checked(
                         if udp { pause.wait_for(|paused| !paused).await.ok()?; }
                         let _host = host.acquire().await.ok()?;
                         let _global = global.acquire().await.ok()?;
-                        if *cancel_state.borrow() || *http_stop_state.borrow() {
+                        if udp && *pause.borrow() { continue; }
+                        let _guard = WorkerGuard(&gate);
+                        if !gate.enter(None, || {
+                            progress.dispatched.get_or_init(Instant::now);
+                            if let Some(tx) = &progress_tx {
+                                let _ = tx.send(BatchEvent::Started {
+                                    targets: members.iter().map(|(id, _)| id.clone()).collect(),
+                                });
+                            }
+                        }) {
                             return None;
                         }
-                        if udp && *pause.borrow() { continue; }
-                        // beta2 C1/C4：仅在真正获得全部并发槽并即将发起传输时登记“已开始”。
-                        if let Some(tx) = &progress_tx {
-                            let _ = tx.send(BatchEvent::Started {
-                                targets: members.iter().map(|(id, _)| id.clone()).collect(),
-                            });
-                        }
                         let outcome = transport.fetch_tracked(request, &progress).await;
+                        if gate.stopped.borrow().is_some_and(|(cause, _)| cause != StopCause::Http(index)) {
+                            return None;
+                        }
+                        let timing = progress.timing(Instant::now());
+                        let observed_at = time::OffsetDateTime::now_utc();
+                        // Untracked transports expose status only on completion.
                         if matches!(outcome.status, Some(403 | 429)) {
-                            http_stop_tx.send_replace(true);
+                            gate.stop(StopCause::Http(index));
                         }
                         let markers = qos.observe(ObservationPoint {
                             protocol,
@@ -1014,25 +1178,57 @@ pub(crate) async fn run_batch_checked(
                         });
                         if let Some(tx) = &progress_tx {
                             let _ = tx.send(BatchEvent::Finished {
-                                targets: members.clone(),
+                                targets: members,
                                 outcome: Box::new(outcome.clone()),
                                 markers: markers.clone(),
+                                timing,
+                                observed_at,
                             });
                         }
                         break Some((outcome, markers));
                     }
-                } => (index, outcome, false),
+                } => (index, outcome),
             }
         });
     }
     let mut completed = HashMap::new();
-    let mut timed_out = false;
+    let mut worker_failed = false;
     while let Some(item) = tasks.join_next().await {
-        let (index, outcome, expired) =
-            item.map_err(|_| crate::targets::ConfigError::field("check", "传输任务异常结束"))?;
-        timed_out |= expired;
-        if let Some(outcome) = outcome {
-            completed.insert(index, outcome);
+        match item {
+            Ok((index, Some(outcome))) => {
+                completed.insert(index, outcome);
+            }
+            Ok((_, None)) => {}
+            Err(_) => {
+                worker_failed = true;
+                gate.stop(StopCause::Failed);
+            }
+        }
+    }
+    let stop = *gate.stopped.borrow();
+    if let Some((StopCause::Http(index), _)) = stop {
+        if let std::collections::hash_map::Entry::Vacant(slot) = completed.entry(index) {
+            let progress = &progress_records[index];
+            if let Some(outcome) = progress.interrupted_http_stop() {
+                if let Some(tx) = &progress_tx {
+                    let _ = tx.send(BatchEvent::Finished {
+                        targets: group_members.remove(&index).unwrap_or_default(),
+                        outcome: Box::new(outcome.clone()),
+                        markers: Vec::new(),
+                        observed_at: time::OffsetDateTime::now_utc(),
+                        timing: progress.timing(Instant::now()),
+                    });
+                }
+                slot.insert((outcome, Vec::new()));
+            }
+        }
+    }
+    let mut interrupted = HashMap::new();
+    if let Some((_, at)) = stop {
+        for (id, index, _) in &order {
+            if !completed.contains_key(index) {
+                interrupted.insert(id.clone(), progress_records[*index].timing(at));
+            }
         }
     }
     let transport_ledger = progress_records
@@ -1058,13 +1254,13 @@ pub(crate) async fn run_batch_checked(
         }
     }
     results.reverse();
-    let stopped_for_http = *http_stop_tx.borrow();
-    Ok(BatchOutcome {
+    BatchOutcome {
         items: results,
-        timed_out,
-        stopped_for_http,
+        stop,
+        worker_failed,
+        interrupted,
         transport_ledger,
-    })
+    }
 }
 
 /// 判断 URL 是否为本机/私有目的地（准入层拒绝，不做 SSRF）。

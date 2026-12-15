@@ -1170,7 +1170,7 @@ impl ParallaxeGuiApp {
                 .is_some_and(|(_, _, run_id)| run_id == &event.run_id)
             {
                 if let Some((request, autonomous, _)) = self.bridge_active.take() {
-                    // 只回传脱敏报告；取消/异常一律显式失败，绝不伪造完整报告。
+                    // 已受理的运行回传脱敏报告及原始终止原因，保留取消前已完成的证据。
                     let report = self
                         .state
                         .runs
@@ -1195,18 +1195,16 @@ impl ParallaxeGuiApp {
                             report.autonomous_mode = Some(autonomous);
                             report
                         });
-                    match (event.event, report) {
-                        (EventName::RunFinished, Some(report)) => {
+                    match report {
+                        Some(report) => {
                             if let Err(error) =
                                 self.ai_bridge.complete(&request, report, autonomous)
                             {
                                 self.ai_debug.last_notice = Some(error);
                             }
                         }
-                        (_, _) => {
-                            let _ = self
-                                .ai_bridge
-                                .fail(&request, "运行被取消或异常终止，未产出完整报告");
+                        None => {
+                            let _ = self.ai_bridge.fail(&request, "运行结束时未收到报告");
                         }
                     }
                 }
@@ -3106,6 +3104,12 @@ impl ParallaxeGuiApp {
                         }
                         Some(parallaxe_core::contracts::Termination::GlobalTimeout) => {
                             translate(locale, "gui.matrix.exec.timeout", &[])
+                        }
+                        Some(parallaxe_core::contracts::Termination::Failed) => {
+                            translate(locale, "gui.matrix.exec.failed", &[])
+                        }
+                        Some(parallaxe_core::contracts::Termination::Partial) => {
+                            translate(locale, "gui.matrix.exec.partial", &[])
                         }
                         _ if r.is_fixture => translate(locale, "gui.matrix.exec.fixture", &[]),
                         _ => translate(locale, "gui.matrix.exec.done", &[]),

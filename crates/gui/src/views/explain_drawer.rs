@@ -42,6 +42,8 @@ fn plain_reason_label(code: &str) -> &str {
         reason::NOT_SELECTED => "不在本次检测范围",
         reason::SAFE_DEFAULT_FALSE => "默认不自动检测",
         reason::GLOBAL_TIMEOUT => "检测已超时",
+        reason::TRANSPORT_TASK_FAILED => "传输任务异常，检测未完成",
+        reason::QOS_HTTP_STOP => "收到 HTTP 403 或 429，已停止检测",
         reason::CANCELLED => "检测已取消",
         reason::BUDGET_EXHAUSTED => "已达检测预算上限",
         reason::ADMISSION_GRANT_EXPIRED => "联网许可已过期",

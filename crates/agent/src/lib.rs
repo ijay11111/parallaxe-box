@@ -790,21 +790,25 @@ async fn handle_ai_request_status(session: &mut Session, args: &Value) -> Value 
 
 fn ai_result_data(session: &mut Session, request: &BridgeRequest, result: BridgeResult) -> Value {
     let data = match result.status {
-        ResultStatus::Completed | ResultStatus::Partial => {
+        ResultStatus::Failed if result.report.is_none() => json!({
+            "request_id": request.request_id,
+            "status": "FAILED",
+            "termination": result.termination,
+            "autonomous": result.autonomous,
+            "network_request_count": result.network_request_count,
+            "error": result.error,
+            "protocol_version": PROTOCOL_VERSION,
+        }),
+        ResultStatus::Completed | ResultStatus::Partial | ResultStatus::Failed => {
             let Some(report) = result.report else {
                 return ai_error("INTERNAL", "结果缺少报告");
             };
             let run_id = report.run_id.clone();
             let termination = report.termination;
             session.store(run_id.clone(), report, Vec::new());
-            let status_str = if result.status == ResultStatus::Completed {
-                "COMPLETED"
-            } else {
-                "PARTIAL"
-            };
             json!({
                 "request_id": request.request_id,
-                "status": status_str,
+                "status": result.status,
                 "termination": termination,
                 "run_id": run_id,
                 "origin": result.origin,
@@ -821,15 +825,6 @@ fn ai_result_data(session: &mut Session, request: &BridgeRequest, result: Bridge
             "autonomous": false,
             "network_request_count": 0,
             "reason": result.denied_reason,
-            "protocol_version": PROTOCOL_VERSION,
-        }),
-        ResultStatus::Failed => json!({
-            "request_id": request.request_id,
-            "status": "FAILED",
-            "termination": result.termination,
-            "autonomous": result.autonomous,
-            "network_request_count": result.network_request_count,
-            "error": result.error,
             "protocol_version": PROTOCOL_VERSION,
         }),
     };
@@ -1362,6 +1357,31 @@ fn safe_error(error: &ConfigError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn accepted_failures_and_cancellations_keep_the_report_and_original_termination() {
+        use parallaxe_core::Termination;
+        for (termination, status) in [
+            (Termination::Failed, "FAILED"),
+            (Termination::Cancelled, "PARTIAL"),
+        ] {
+            let request =
+                BridgeRequest::new(AiScope::for_profile("simple", "test"), 3500, 5).unwrap();
+            let mut report =
+                Report::new("0.1.0", "2026-12-01T00:00:00Z", "interrupted", Mode::Online);
+            report.termination = termination;
+            report.network_request_count = 2;
+            report.exit_code = reports::aggregate_report(&report);
+            let mut session = Session::default();
+            let result = BridgeResult::completed(&request, report, false);
+            let receipt = ai_result_data(&mut session, &request, result);
+            assert_eq!(receipt["status"], status);
+            assert_eq!(receipt["termination"], termination.as_str());
+            assert_eq!(receipt["network_request_count"], 2);
+            assert_eq!(receipt["export_ready"], true);
+            assert_eq!(session.runs["interrupted"].report.termination, termination);
+        }
+    }
+
     #[tokio::test]
     async fn broken_output_stops_reader_without_waiting_for_eof() {
         let (mut peer, input) = tokio::io::duplex(64);

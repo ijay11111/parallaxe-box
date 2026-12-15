@@ -56,6 +56,14 @@ v1 原有字段继续保留。已完成的传输按原有 `request_count` 记账
 
 终止前停止派发、结清已启动目标和最后覆盖快照；不再接纳迟到证据。已完成运行不可追加事件。事后 `guard_plan` 创建新预览运行，`GuardPlan.source_run_id`（可选 string）指向已有报告，`run_id` 总指产生计划的运行。预览/离线自检等非联网操作按操作成功与否归约，不因没有页面探测本身报错。
 
+### 在线收尾与计时
+
+- 运行在参数、许可、目标和传输端口均经核对后受理。此前出错没有 `RunStarted`。此后首个生效的停止原因锁定，关闭派发并回收全部任务，排空已提交事件，按目录补齐未完成原因，再提交一次覆盖快照和一个终结事件。
+- 收到 HTTP 403 或 429 响应头即停止派发。触发组保留已观察的状态和计数，其他未完成项标记 `QOS_HTTP_403_429_STOP`，终态为 `PARTIAL`。迟到的取消或超时可中断触发项正文，不能覆盖已生效的停止原因。
+- 工作任务异常退出时记录脱敏 `Error`，缺失项使用 `TRANSPORT_TASK_FAILED`，终态为 `FAILED`。退出码依次按内部失败 1、明确异常 2、未完成或不确定 3、成功 0 归约。该保证适用于进程仍可收尾的错误。发行配置的 `panic=abort` 会直接终止进程，无法在进程内补发事件。
+- 在线 `ts` 取事件提交时的 UTC，证据 `observed_at` 取样本完成时的 UTC，回放沿用注入时间。即使系统时间回拨也按 `seq` 排序。在线 `duration_ms` 从拿到调度槽至传输结束或中断，用单调时钟计量，包含正文读取。首字节仍见 `transport.attempts[].first_byte_ms`，未启动项传输耗时为 0。
+- 在线 `TargetFinished` 的可选 `queue_ms` 和 `parse_ms` 分别记录排队时间和样本处理时间，`RunCancelled` 的可选 `cancel_wait_ms` 记录从取消生效到终态提交前的等待时间，均为单调时钟毫秒数。共享请求只由主请求记账。
+
 ## agent：九种请求，不是远程 shell
 
 一行一个 UTF-8 JSON 对象。请求 `{schema:"parallaxe.agent/v1",id:string,op:string,args:object}`；直接响应 `{id,ok:true,data:object}` 或 `{id,ok:false,error:{code,message_safe}}`；异步通知 `{id,record:<完整 event 信封>}`，id 是**启动该运行**的请求 ID，并非最近收到的命令 ID。先确认运行 ID，再输出其事件；stdout 不掺日志。重复/缺失 id、未知键/动作或含密输入拒绝；无法解析 id 的坏行用 `id:null`，会话可继续。

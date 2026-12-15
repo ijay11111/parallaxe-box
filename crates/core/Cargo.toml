@@ -38,5 +38,5 @@ fs2.workspace = true
 if-addrs.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "full"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync", "full", "test-util"] }
 time.workspace = true

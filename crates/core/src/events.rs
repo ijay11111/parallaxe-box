@@ -11,7 +11,7 @@ pub struct EventLog {
     run_id: String,
     is_fixture: bool,
     seq: u64,
-    ts: String,
+    fixture_ts: Option<String>,
     events: Vec<Event>,
     sink: Option<tokio::sync::mpsc::UnboundedSender<Event>>,
 }
@@ -35,18 +35,27 @@ impl EventLog {
             run_id: run_id.into(),
             is_fixture,
             seq: 0,
-            ts: crate::state::format_time(now),
+            fixture_ts: is_fixture.then(|| crate::state::format_time(now)),
             events: Vec::new(),
             sink,
         }
     }
 
     fn push(&mut self, name: EventName, payload: serde_json::Value) {
+        if self
+            .events
+            .last()
+            .is_some_and(|e| matches!(e.event, EventName::RunFinished | EventName::RunCancelled))
+        {
+            return;
+        }
         self.seq += 1;
         let event = Event::new(
             self.run_id.clone(),
             self.seq,
-            self.ts.clone(),
+            self.fixture_ts
+                .clone()
+                .unwrap_or_else(|| crate::state::format_time(OffsetDateTime::now_utc())),
             self.is_fixture,
             name,
             payload,
@@ -121,6 +130,20 @@ impl EventLog {
         self.push(EventName::TargetFinished, json!({"result": result}));
     }
 
+    pub(crate) fn target_finished_timed(
+        &mut self,
+        result: &crate::contracts::ResultRecord,
+        queue_ms: u64,
+        parse_ms: u64,
+    ) {
+        self.push(
+            EventName::TargetFinished,
+            json!({
+                "result": result, "queue_ms": queue_ms, "parse_ms": parse_ms,
+            }),
+        );
+    }
+
     /// CoverageUpdated：完整快照，不是增量。
     pub fn coverage_updated(&mut self, coverage: &Coverage) {
         self.push(EventName::CoverageUpdated, json!({"coverage": coverage}));
@@ -160,6 +183,15 @@ impl EventLog {
     /// RunCancelled：与 RunFinished 互斥。
     pub fn run_cancelled(&mut self, report: &Report) {
         self.push(EventName::RunCancelled, json!({"report": report}));
+    }
+
+    pub(crate) fn run_cancelled_after(&mut self, report: &Report, cancel_wait_ms: u64) {
+        self.push(
+            EventName::RunCancelled,
+            json!({
+                "report": report, "cancel_wait_ms": cancel_wait_ms,
+            }),
+        );
     }
 
     /// 已完成事件序列。

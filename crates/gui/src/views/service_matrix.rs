@@ -237,6 +237,13 @@ pub fn execution_brief(r: &ResultRecord, run: &RunView, locale: Locale) -> Strin
     {
         return translate(locale, "gui.matrix.exec.cancelled", &[]);
     }
+    match r.reason.as_deref() {
+        Some(reason::TRANSPORT_TASK_FAILED) => {
+            return translate(locale, "gui.matrix.exec.interrupted", &[])
+        }
+        Some(reason::QOS_HTTP_STOP) => return translate(locale, "gui.matrix.exec.stopped", &[]),
+        _ => {}
+    }
     let done = translate(locale, "gui.matrix.exec.done", &[]);
     if r.duration_ms > 0 {
         format!("{done} · {} ms", r.duration_ms)
