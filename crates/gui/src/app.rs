@@ -3790,11 +3790,64 @@ impl ParallaxeGuiApp {
                         self.show_technical_details,
                         actions,
                     );
-                } else {
-                    if self.active_tab == ActiveTab::Overview {
-                        overview_normal::metrics(ui, p, run, locale, spec.summary_columns);
+                } else if self.active_tab == ActiveTab::Overview {
+                    if let Some(r) = run {
+                        // 原型级诊断总览首屏：英雄卡正下方即刻展示双栏（左：服务观测+优先关注；右：交互式环图+双栈链路）
+                        overview_normal::dashboard_grid(
+                            ui,
+                            p,
+                            r,
+                            &self.state,
+                            effective_theme,
+                            locale,
+                            &mut self.overview_service_tab,
+                            !self.reduced_motion,
+                            self.show_technical_details,
+                            actions,
+                        );
                         ui.add_space(SPACE_4);
+                        // L6：首页底部双卡（最近运行 3 条可点击切换 + 检测配置摘要）
+                        let eff = self.schedule_prefs.effective();
+                        let routing_desc = if self.ipv4_only {
+                            if locale == Locale::EnUs {
+                                "IPv4 only"
+                            } else {
+                                "仅 IPv4"
+                            }
+                        } else if locale == Locale::EnUs {
+                            "Default network"
+                        } else {
+                            "默认网络"
+                        };
+                        let settings_summary = overview_normal::OverviewSettingsSummary {
+                            default_scope: check_panel::active_scope_display(
+                                &self.registry,
+                                self.scope_mode,
+                                &self.selected_profile,
+                                &self.checked_targets,
+                                locale,
+                            ),
+                            routing: routing_desc.to_string(),
+                            distribution_active: self.registry.distribution_mode(),
+                            batch_size: eff.batch_size as usize,
+                            interval_ms: eff.min_interval_ms,
+                        };
+                        overview_normal::lower_cards(
+                            ui,
+                            p,
+                            &self.state,
+                            &settings_summary,
+                            locale,
+                            actions,
+                        );
+                        ui.add_space(SPACE_4);
+                        overview_normal::context(ui, p, Some(r), locale, actions);
+                    } else {
+                        overview_normal::metrics(ui, p, None, locale, spec.summary_columns);
+                        ui.add_space(SPACE_4);
+                        overview_normal::context(ui, p, None, locale, actions);
                     }
+                } else {
                     if let Some(r) = run {
                         service_matrix::finding(
                             ui,
@@ -3812,39 +3865,12 @@ impl ParallaxeGuiApp {
                         effective_theme,
                         spec.tier,
                         &mut self.table_density,
-                        self.active_tab == ActiveTab::Services,
+                        true,
                         self.show_technical_details,
                         self.show_ip,
                         &mut self.matrix_group_filter,
                         actions,
                     );
-                    if self.active_tab == ActiveTab::Overview {
-                        if let Some(r) = self.state.active_run() {
-                            ui.add_space(SPACE_4);
-                            overview_normal::verdict_donut_and_dual_stack(
-                                ui,
-                                p,
-                                r,
-                                &self.state,
-                                effective_theme,
-                                locale,
-                                actions,
-                            );
-                            ui.add_space(SPACE_4);
-                            overview_normal::service_observations_card(
-                                ui,
-                                p,
-                                r,
-                                &self.state,
-                                effective_theme,
-                                locale,
-                                &mut self.overview_service_tab,
-                                actions,
-                            );
-                        }
-                        ui.add_space(SPACE_4);
-                        overview_normal::context(ui, p, self.state.active_run(), locale, actions);
-                    }
                 }
                 if self.state.active_run().is_none() {
                     ui.add_space(SPACE_4);

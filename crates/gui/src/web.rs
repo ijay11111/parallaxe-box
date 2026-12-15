@@ -25,11 +25,14 @@ use parallaxe_core::Locale;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 
+use crate::brand_icons::{
+    donut_color_for_state, paint_interactive_donut, paint_service_brand_icon, DonutSlice,
+};
 use crate::hero_globe::{paint_hero_sky_and_globe, HERO_COLORS};
 use crate::plugin_ui::{
     render_plugin_page, PluginUiPalette, EMBEDDED_THIRD_PARTY_PLUGINS_MD, THIRD_PARTY_PLUGINS_URL,
 };
-use crate::theme::{apply_theme, render_state_badge, Palette, ThemeMode};
+use crate::theme::{apply_theme, render_state_badge, state_badge, Palette, ThemeMode};
 
 const WEB_SETTINGS_KEY: &str = "parallaxe.settings/v1";
 const WEB_PLUGIN_RAW_KEY: &str = "parallaxe.web_plugins/v1";
@@ -903,6 +906,33 @@ impl eframe::App for WebApp {
                                 );
                                 ui.add_space(4.0);
                             }
+                            // 判定分布环图（与桌面端共用 brand_icons 渲染，穷举 9 态）
+                            let mut slices = Vec::new();
+                            for st in parallaxe_core::contracts::State::ALL {
+                                let n =
+                                    self.report.results.iter().filter(|r| r.state == st).count();
+                                if n > 0 {
+                                    let b = state_badge(st, effective_theme);
+                                    slices.push(DonutSlice {
+                                        state: Some(st),
+                                        label: b.label(self.locale),
+                                        count: n,
+                                        color: donut_color_for_state(Some(st), effective_theme),
+                                    });
+                                }
+                            }
+                            let _ = paint_interactive_donut(
+                                ui,
+                                ui.make_persistent_id(("web_donut", self.report.run_id.as_str())),
+                                118.0,
+                                self.report.results.len(),
+                                &translate(self.locale, "gui.overview.donut.total", &[]),
+                                &slices,
+                                None,
+                                true,
+                                palette,
+                            );
+                            ui.add_space(6.0);
                             for row in self.report.results.iter().take(12) {
                                 let src = reports::source_run_label(
                                     &self.report,
@@ -910,6 +940,7 @@ impl eframe::App for WebApp {
                                     self.locale,
                                 );
                                 ui.horizontal_wrapped(|ui| {
+                                    paint_service_brand_icon(ui, &row.target, 22.0, palette);
                                     ui.label(
                                         RichText::new(&row.target)
                                             .strong()

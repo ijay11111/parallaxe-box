@@ -6,6 +6,9 @@
 //! - 底部双栏上下文卡等宽对齐，间距 16px，窄屏自动切单列堆叠。
 
 use crate::{
+    brand_icons::{
+        donut_color_for_state, paint_interactive_donut, paint_service_brand_icon, DonutSlice,
+    },
     hero_globe::{paint_hero_sky_and_globe, HERO_COLORS},
     icons::{icon, icon_tile, IconKind},
     layout::ActiveTab,
@@ -16,14 +19,11 @@ use crate::{
         SPACE_1, SPACE_2, SPACE_3, SPACE_4,
     },
     views::{
-        service_matrix::{service_name, summary as row_summary},
+        service_matrix::{self, service_name, summary as row_summary},
         UiAction,
     },
 };
-use egui::{
-    pos2, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Rounding, Sense, Stroke, Ui,
-    UiBuilder,
-};
+use egui::{pos2, vec2, Color32, Margin, Rect, RichText, Rounding, Sense, Stroke, Ui, UiBuilder};
 use parallaxe_core::contracts::{AttemptFamily, ObservedFamily, State};
 use parallaxe_core::i18n::{translate, Locale};
 
@@ -274,12 +274,13 @@ pub fn context(
     }
 }
 
-/// 概览首屏「服务观测」子页签。
+/// 概览首屏「服务观测」子页签（与原型 `servicesPanel` 对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverviewServiceTab {
     #[default]
     Review,
     Fresh,
+    KeyServices,
     All,
 }
 
@@ -612,252 +613,192 @@ fn hero_glass_button(ui: &mut Ui, label: &str) -> egui::Response {
     resp
 }
 
-/// 判定分布环图 + 双栈链路 + 最新运行卡片（与 `Parallaxe_Box_Desktop.html` 诊断总览对齐）。
-pub fn verdict_donut_and_dual_stack(
+/// 首页「检测配置」卡（L6）与主双栏所需只读上下文。
+pub struct OverviewSettingsSummary {
+    pub default_scope: String,
+    pub routing: String,
+    pub distribution_active: bool,
+    pub batch_size: usize,
+    pub interval_ms: u64,
+}
+
+/// beta3 返工 B：与原型 `Parallaxe_Box_Desktop.html` 对齐的总览双栏核心面板（首屏可见）：
+/// - 左侧 ~62%：服务观测列表（矢量品牌图标 + 9 态徽章 + 资格说明入口 + 观测摘要 + 来源 + 箭头）+ 优先关注条；
+/// - 右侧 ~38%：交互式判定分布环图（悬停高亮/降暗 + 图例计数与百分比 + L7 可点击 KPI 胶囊）+ 双栈 IPv4/IPv6 进度条卡。
+#[allow(clippy::too_many_arguments)]
+pub fn dashboard_grid(
     ui: &mut Ui,
     p: Palette,
     run: &RunView,
     state: &AppState,
     theme: ThemeMode,
     locale: Locale,
+    active_tab: &mut OverviewServiceTab,
+    animate: bool,
+    show_tech: bool,
     actions: &mut Vec<UiAction>,
 ) {
-    let draw_donut_card = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
+    let avail_w = ui.available_width();
+    if avail_w >= 860.0 {
+        let gap = SPACE_4;
+        let left_w = ((avail_w - gap) * 0.615).floor().max(400.0);
+        let right_w = (avail_w - gap - left_w).max(280.0);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(
+                vec2(left_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(left_w);
+                    service_observations_card(
+                        ui, p, run, state, theme, locale, active_tab, actions,
+                    );
+                    ui.add_space(SPACE_3);
+                    service_matrix::finding(ui, run, theme, locale, show_tech, actions);
+                },
+            );
+            ui.allocate_ui_with_layout(
+                vec2(right_w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(right_w);
+                    verdict_donut_card(ui, p, run, theme, locale, animate, actions);
+                    ui.add_space(SPACE_4);
+                    dual_stack_paths_card(ui, p, run, locale, actions);
+                },
+            );
+        });
+    } else {
+        verdict_donut_card(ui, p, run, theme, locale, animate, actions);
+        ui.add_space(SPACE_3);
+        dual_stack_paths_card(ui, p, run, locale, actions);
+        ui.add_space(SPACE_3);
+        service_observations_card(ui, p, run, state, theme, locale, active_tab, actions);
+        ui.add_space(SPACE_3);
+        service_matrix::finding(ui, run, theme, locale, show_tech, actions);
+    }
+}
+
+/// beta3 L6：首页底部双卡（左：最新运行 3 条可点击切换；右：检测配置摘要 + 高级网络入口）。
+pub fn lower_cards(
+    ui: &mut Ui,
+    p: Palette,
+    state: &AppState,
+    settings: &OverviewSettingsSummary,
+    locale: Locale,
+    actions: &mut Vec<UiAction>,
+) {
+    let draw_recent = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.set_min_height(152.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(translate(locale, "gui.overview.donut.title", &[]))
+                    RichText::new(translate(locale, "gui.overview.recent.title", &[]))
                         .size(FONT_TITLE)
                         .strong()
                         .color(p.text_primary),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .link(translate(locale, "gui.context.coverage.link", &[]))
+                        .link(format!(
+                            "{} →",
+                            translate(locale, "gui.overview.recent.history_link", &[])
+                        ))
                         .clicked()
                     {
-                        actions.push(UiAction::SwitchTab(ActiveTab::Coverage));
+                        actions.push(UiAction::SwitchTab(ActiveTab::Timeline));
                     }
                 });
-            });
-            ui.add_space(SPACE_3);
-
-            let counts = run.state_counts();
-            let uncovered_n = run.effective_skipped().len();
-            // 穷举全部 9 态（颜色仅作辅助编码，右侧图例必配文字与数值）
-            let mut slices: Vec<(Option<State>, String, usize, Color32)> = Vec::new();
-            for st in State::ALL {
-                let n = match st {
-                    State::Ok => counts.ok,
-                    State::Restricted => counts.restricted,
-                    State::Blocked => counts.blocked,
-                    State::ReachableOnly => counts.reachable_only,
-                    State::LocalPathError => counts.local_path_error,
-                    State::Conflict => counts.conflict,
-                    State::Unknown => counts.unknown,
-                    State::SignalStale => counts.signal_stale,
-                    State::Unsupported => counts.unsupported,
-                };
-                if n > 0 {
-                    let badge = state_badge(st, theme);
-                    slices.push((Some(st), badge.label(locale), n, badge.fg));
-                }
-            }
-            if uncovered_n > 0 {
-                slices.push((
-                    None,
-                    translate(locale, "gui.overview.donut.uncovered", &[]),
-                    uncovered_n,
-                    p.text_muted,
-                ));
-            }
-            let total: usize = slices.iter().map(|s| s.2).sum();
-
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(SPACE_4, SPACE_2);
-                // 绘制平滑环形图
-                let donut_size = 112.0_f32;
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(donut_size, donut_size), Sense::hover());
-                let painter = ui.painter();
-                let center = rect.center();
-                let radius = donut_size * 0.39;
-                let stroke_w = 13.0_f32;
-                if total == 0 {
-                    painter.circle_stroke(center, radius, Stroke::new(stroke_w, p.border_subtle));
-                } else {
-                    let mut angle = -std::f32::consts::FRAC_PI_2;
-                    for &(_, _, n, color) in &slices {
-                        let sweep = (n as f32 / total as f32) * std::f32::consts::TAU;
-                        let steps = ((sweep / 0.08).ceil() as usize).clamp(3, 64);
-                        let mut pts = Vec::with_capacity(steps + 1);
-                        for k in 0..=steps {
-                            let a = angle + sweep * (k as f32 / steps as f32);
-                            pts.push(pos2(
-                                center.x + radius * a.cos(),
-                                center.y + radius * a.sin(),
-                            ));
-                        }
-                        painter.add(egui::Shape::line(pts, Stroke::new(stroke_w, color)));
-                        angle += sweep;
-                    }
-                }
-                painter.text(
-                    pos2(center.x, center.y - 7.0),
-                    Align2::CENTER_CENTER,
-                    total.to_string(),
-                    FontId::monospace(18.0),
-                    p.text_primary,
-                );
-                painter.text(
-                    pos2(center.x, center.y + 11.0),
-                    Align2::CENTER_CENTER,
-                    translate(locale, "gui.overview.donut.total", &[]),
-                    FontId::proportional(11.0),
-                    p.text_muted,
-                );
-
-                // 图例（颜色 + 状态名称 + 精确计数，支持直接点击跳入服务矩阵对应状态筛选）
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = SPACE_1;
-                    for (st_opt, label, n, color) in &slices {
-                        let clicked = ui
-                            .horizontal(|ui| {
-                                let (dot, _) =
-                                    ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 4.5, *color);
-                                ui.link(
-                                    RichText::new(format!("{label}  {n}"))
-                                        .size(FONT_META)
-                                        .color(p.text_primary),
-                                )
-                                .clicked()
-                            })
-                            .inner;
-                        if clicked {
-                            if let Some(st) = st_opt {
-                                actions.push(UiAction::JumpToServiceState(*st));
-                            } else {
-                                actions.push(UiAction::JumpToServiceBucket(
-                                    ServiceFilterBucket::IdleOrSkipped,
-                                ));
-                            }
-                        }
-                    }
-                });
-            });
-        });
-    };
-
-    let draw_dual_and_recent_card = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
-        card_frame(p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(translate(locale, "gui.overview.dual.title", &[]))
-                        .size(FONT_TITLE)
-                        .strong()
-                        .color(p.text_primary),
-                );
-                if run.has_inherited_results() {
-                    render_pill(
-                        ui,
-                        &translate(locale, "gui.overview.dual.includes_history", &[]),
-                        p.info_fg,
-                        p.info_bg,
-                        p.info_fg,
-                    );
-                }
             });
             ui.add_space(SPACE_2);
 
-            let rows = run.ordered_results();
-            let total = rows.len().max(1);
-            let v4_n = rows
-                .iter()
-                .filter(|r| {
-                    r.path.observed_family == Some(ObservedFamily::V4)
-                        || r.transport
-                            .attempts
-                            .iter()
-                            .any(|a| a.family == AttemptFamily::V4 && a.http_status.is_some())
-                })
-                .count();
-            let v6_n = rows
-                .iter()
-                .filter(|r| {
-                    r.path.observed_family == Some(ObservedFamily::V6)
-                        || r.transport
-                            .attempts
-                            .iter()
-                            .any(|a| a.family == AttemptFamily::V6)
-                })
-                .count();
-
-            for (family, desc_key, count, bar_id) in [
-                ("IPv4", "gui.overview.dual.responded", v4_n, "dual_v4_bar"),
-                ("IPv6", "gui.overview.dual.recorded", v6_n, "dual_v6_bar"),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(family)
-                            .monospace()
-                            .strong()
-                            .size(FONT_META)
-                            .color(p.text_primary),
-                    );
-                    ui.label(
-                        RichText::new(translate(locale, desc_key, &[]))
-                            .size(FONT_META)
-                            .color(p.text_muted),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{count} / {}", rows.len()))
-                                .monospace()
-                                .size(FONT_META)
-                                .color(p.text_secondary),
-                        );
-                    });
-                });
-                ui.add_space(2.0);
-                render_animated_bar(
-                    ui,
-                    ui.make_persistent_id(bar_id),
-                    (count as f32) / (total as f32),
-                    5.0,
-                    p.accent,
-                    p.border_subtle,
-                );
-                ui.add_space(SPACE_2);
-            }
-
-            if !state.run_order.is_empty() {
-                ui.separator();
-                ui.add_space(SPACE_2);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(translate(locale, "gui.overview.recent.title", &[]))
-                            .size(FONT_META)
-                            .strong()
-                            .color(p.text_secondary),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .link(translate(locale, "gui.overview.recent.history_link", &[]))
-                            .clicked()
-                        {
-                            actions.push(UiAction::SwitchTab(ActiveTab::Timeline));
-                        }
-                    });
-                });
-                ui.add_space(SPACE_1);
+            if state.run_order.is_empty() {
+                ui.label(RichText::new("—").size(FONT_META).color(p.text_muted));
+            } else {
                 for (rev_idx, rid) in state.run_order.iter().rev().take(3).enumerate() {
+                    if rev_idx > 0 {
+                        ui.separator();
+                    }
                     let ord = state.run_order.len() - rev_idx;
                     let is_active = state.active_run_id.as_deref() == Some(rid.as_str());
-                    let lbl = translate(locale, "gui.timeline.run", &[&ord.to_string()]);
-                    if ui.selectable_label(is_active, lbl).clicked() {
+                    let r_ref = state.runs.get(rid);
+                    let mode_txt = r_ref.map_or("", |rv| {
+                        if rv.is_fixture {
+                            if locale == Locale::EnUs {
+                                "Offline fixture"
+                            } else {
+                                "离线示例"
+                            }
+                        } else if rv.imported {
+                            if locale == Locale::EnUs {
+                                "Imported report"
+                            } else {
+                                "导入报告"
+                            }
+                        } else if locale == Locale::EnUs {
+                            "Local check"
+                        } else {
+                            "本机检测"
+                        }
+                    });
+                    let cov_txt = r_ref.map_or_else(String::new, |rv| {
+                        let c = rv
+                            .coverage
+                            .as_ref()
+                            .map(|cv| cv.covered.len())
+                            .unwrap_or(rv.result_order.len());
+                        let s = rv
+                            .coverage
+                            .as_ref()
+                            .map(|cv| cv.selected_count as usize)
+                            .unwrap_or(rv.selected_ids.len().max(c));
+                        format!("{c} / {s}")
+                    });
+
+                    let row_resp = egui::Frame::none()
+                        .fill(if is_active {
+                            p.accent_soft
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .rounding(Rounding::same(RADIUS_MD))
+                        .inner_margin(Margin::symmetric(SPACE_2, SPACE_2))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("#{ord:02}"))
+                                        .monospace()
+                                        .strong()
+                                        .size(FONT_META)
+                                        .color(p.accent),
+                                );
+                                ui.label(
+                                    RichText::new(mode_txt)
+                                        .size(FONT_BODY)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("→").size(FONT_META).color(p.text_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(cov_txt)
+                                                .monospace()
+                                                .size(FONT_META)
+                                                .color(p.text_secondary),
+                                        );
+                                    },
+                                );
+                            });
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if row_resp.clicked() {
                         actions.push(UiAction::SelectRun(rid.clone()));
                     }
                 }
@@ -865,22 +806,511 @@ pub fn verdict_donut_and_dual_stack(
         });
     };
 
-    if ui.available_width() < 760.0 {
-        draw_donut_card(ui, actions);
+    let draw_settings = |ui: &mut Ui, actions: &mut Vec<UiAction>| {
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(152.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(translate(locale, "gui.overview.settings.title", &[]))
+                        .size(FONT_TITLE)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .link(format!(
+                            "{} →",
+                            translate(locale, "gui.overview.settings.advanced_link", &[])
+                        ))
+                        .clicked()
+                    {
+                        actions.push(UiAction::SwitchTab(ActiveTab::Settings));
+                    }
+                });
+            });
+            ui.add_space(SPACE_2);
+
+            let dist_txt = if settings.distribution_active {
+                translate(locale, "gui.overview.settings.dist_release", &[])
+            } else {
+                translate(locale, "gui.overview.settings.dist_source", &[])
+            };
+            let pace_txt = format!("{} / {} ms", settings.batch_size, settings.interval_ms);
+            for (idx, (k_key, val)) in [
+                (
+                    "gui.overview.settings.default_scope",
+                    settings.default_scope.as_str(),
+                ),
+                ("gui.overview.settings.routing", settings.routing.as_str()),
+                ("gui.overview.settings.distribution", dist_txt.as_str()),
+                ("gui.overview.settings.batch_gap", pace_txt.as_str()),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if idx > 0 {
+                    ui.add_space(SPACE_1);
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(translate(locale, k_key, &[]))
+                            .size(FONT_META)
+                            .color(p.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(val)
+                                .size(FONT_META)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                    });
+                });
+            }
+        });
+    };
+
+    if ui.available_width() < 740.0 {
+        draw_recent(ui, actions);
         ui.add_space(SPACE_4);
-        draw_dual_and_recent_card(ui, actions);
+        draw_settings(ui, actions);
     } else {
         spaced_columns(ui, 2, SPACE_4, |col_ui, idx| {
             if idx == 0 {
-                draw_donut_card(col_ui, actions);
+                draw_recent(col_ui, actions);
             } else {
-                draw_dual_and_recent_card(col_ui, actions);
+                draw_settings(col_ui, actions);
             }
         });
     }
 }
 
-/// 概览「服务观测需复核清单」（三件套：状态 + 原因摘要 + 证据来源轮次，UNKNOWN/CONFLICT/SIGNAL_STALE 列表层直显）。
+/// 独立「判定分布」环图卡片（含悬停高亮/降暗、图例计数+百分比、以及 L7 可点击 KPI 胶囊）。
+pub fn verdict_donut_card(
+    ui: &mut Ui,
+    p: Palette,
+    run: &RunView,
+    theme: ThemeMode,
+    locale: Locale,
+    animate: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(translate(locale, "gui.overview.donut.title", &[]))
+                    .size(FONT_TITLE)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .link(format!(
+                        "{} →",
+                        translate(locale, "gui.overview.hero.coverage_detail", &[])
+                    ))
+                    .clicked()
+                {
+                    actions.push(UiAction::SwitchTab(ActiveTab::Coverage));
+                }
+            });
+        });
+        ui.add_space(SPACE_3);
+
+        let counts = run.state_counts();
+        let uncovered_n = run.effective_skipped().len();
+        // 穷举全部 9 态（颜色仅作辅助编码，右侧图例必配文字、数值与百分比）
+        let mut slices: Vec<DonutSlice> = Vec::new();
+        for st in State::ALL {
+            let n = match st {
+                State::Ok => counts.ok,
+                State::Restricted => counts.restricted,
+                State::Blocked => counts.blocked,
+                State::ReachableOnly => counts.reachable_only,
+                State::LocalPathError => counts.local_path_error,
+                State::Conflict => counts.conflict,
+                State::Unknown => counts.unknown,
+                State::SignalStale => counts.signal_stale,
+                State::Unsupported => counts.unsupported,
+            };
+            if n > 0 {
+                let badge = state_badge(st, theme);
+                slices.push(DonutSlice {
+                    state: Some(st),
+                    label: badge.label(locale),
+                    count: n,
+                    color: donut_color_for_state(Some(st), theme),
+                });
+            }
+        }
+        if uncovered_n > 0 {
+            slices.push(DonutSlice {
+                state: None,
+                label: translate(locale, "gui.overview.donut.uncovered", &[]),
+                count: uncovered_n,
+                color: donut_color_for_state(None, theme),
+            });
+        }
+        let total: usize = slices.iter().map(|s| s.count).sum();
+
+        // 悬停联动状态（存于 egui temp memory：悬停环片或图例时双向联动降暗其余分片）
+        let hover_mem_id = ui.make_persistent_id("overview_donut_hover");
+        let prev_hover: Option<usize> = ui.ctx().data(|d| d.get_temp(hover_mem_id)).flatten();
+        let mut next_hover: Option<usize> = None;
+
+        let donut_diam = if ui.available_width() >= 330.0 {
+            138.0_f32
+        } else {
+            116.0_f32
+        };
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = SPACE_3;
+            let (ring_hover, ring_click) = paint_interactive_donut(
+                ui,
+                ui.make_persistent_id(("overview_donut_sweep", run.run_id.as_str())),
+                donut_diam,
+                total,
+                &translate(locale, "gui.overview.donut.total", &[]),
+                &slices,
+                prev_hover,
+                animate,
+                p,
+            );
+            if ring_hover.is_some() {
+                next_hover = ring_hover;
+            }
+            if let Some(idx) = ring_click {
+                if let Some(sl) = slices.get(idx) {
+                    push_donut_filter(sl.state, actions);
+                }
+            }
+
+            // 右侧交互式图例（颜色点 + 状态名称 + 数值 + 百分比）
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for (idx, sl) in slices.iter().enumerate() {
+                    let pct = if total > 0 {
+                        ((sl.count as f32 * 100.0) / total as f32).round() as usize
+                    } else {
+                        0
+                    };
+                    let is_hi = prev_hover == Some(idx);
+                    let row_resp = egui::Frame::none()
+                        .fill(if is_hi {
+                            p.surface_hover
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .rounding(Rounding::same(6.0))
+                        .inner_margin(Margin::symmetric(6.0, 3.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width().max(110.0));
+                            ui.horizontal(|ui| {
+                                let (dot, _) =
+                                    ui.allocate_exact_size(vec2(9.0, 9.0), Sense::hover());
+                                ui.painter().rect_filled(dot, Rounding::same(3.0), sl.color);
+                                ui.label(
+                                    RichText::new(&sl.label).size(12.5).color(p.text_secondary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{pct}%"))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(p.text_muted),
+                                        );
+                                        ui.label(
+                                            RichText::new(sl.count.to_string())
+                                                .monospace()
+                                                .strong()
+                                                .size(12.5)
+                                                .color(p.text_primary),
+                                        );
+                                    },
+                                );
+                            });
+                        })
+                        .response
+                        .interact(Sense::click());
+                    if row_resp.hovered() {
+                        next_hover = Some(idx);
+                    }
+                    if row_resp.clicked() {
+                        push_donut_filter(sl.state, actions);
+                    }
+                }
+            });
+        });
+
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(hover_mem_id, next_hover));
+
+        // 紧凑 2×2 可点击 KPI 胶囊（L7：全部可点跳转筛选，同时保持「明确异常」首屏醒目可见）
+        ui.add_space(SPACE_3);
+        ui.separator();
+        ui.add_space(SPACE_2);
+        let anomaly_n = counts.definite_anomalies();
+        let conflict_n = run.total_conflict_targets();
+        let unknown_n = run.total_unknown_targets();
+        let covered_val = run
+            .coverage
+            .as_ref()
+            .map(|c| format!("{} / {}", c.covered.len(), c.selected_count))
+            .unwrap_or_else(|| format!("{} / {}", run.result_order.len(), run.selected_ids.len()));
+
+        let kpi_items = [
+            (
+                translate(locale, "gui.kpi.anomaly.title", &[]),
+                anomaly_n.to_string(),
+                if anomaly_n > 0 {
+                    p.danger_fg
+                } else {
+                    p.text_primary
+                },
+                Some(ServiceFilterBucket::Attention),
+            ),
+            (
+                translate(locale, "gui.kpi.conflict.title", &[]),
+                conflict_n.to_string(),
+                if conflict_n > 0 {
+                    p.warning_fg
+                } else {
+                    p.text_primary
+                },
+                None,
+            ),
+            (
+                translate(locale, "gui.kpi.unknown.title", &[]),
+                unknown_n.to_string(),
+                if unknown_n > 0 {
+                    p.info_fg
+                } else {
+                    p.text_primary
+                },
+                None,
+            ),
+            (
+                translate(locale, "gui.kpi.coverage.title", &[]),
+                covered_val,
+                p.accent,
+                Some(ServiceFilterBucket::All),
+            ),
+        ];
+
+        for (r_idx, chunk) in kpi_items.chunks(2).enumerate() {
+            if r_idx > 0 {
+                ui.add_space(SPACE_2);
+            }
+            spaced_columns(ui, 2, SPACE_2, |col_ui, idx| {
+                let (title, val, num_col, bucket) = &chunk[idx];
+                let chip = egui::Frame::none()
+                    .fill(p.card_alt)
+                    .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                    .rounding(Rounding::same(RADIUS_MD))
+                    .inner_margin(Margin::symmetric(SPACE_2, 6.0))
+                    .show(col_ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).size(11.5).color(p.text_secondary));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(val)
+                                            .monospace()
+                                            .strong()
+                                            .size(14.0)
+                                            .color(*num_col),
+                                    );
+                                },
+                            );
+                        });
+                    })
+                    .response
+                    .interact(Sense::click());
+                if chip.clicked() {
+                    if let Some(b) = bucket {
+                        actions.push(UiAction::JumpToServiceBucket(*b));
+                    } else if r_idx == 0 && idx == 1 {
+                        actions.push(UiAction::JumpToServiceState(State::Conflict));
+                    } else if r_idx == 1 && idx == 0 {
+                        actions.push(UiAction::JumpToServiceState(State::Unknown));
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn push_donut_filter(state: Option<State>, actions: &mut Vec<UiAction>) {
+    if let Some(st) = state {
+        actions.push(UiAction::JumpToServiceState(st));
+    } else {
+        actions.push(UiAction::JumpToServiceBucket(
+            ServiceFilterBucket::IdleOrSkipped,
+        ));
+    }
+}
+
+/// 独立「双栈链路」卡片（IPv4 蓝色进度条 + IPv6 紫色进度条 + 链路体检跳转）。
+pub fn dual_stack_paths_card(
+    ui: &mut Ui,
+    p: Palette,
+    run: &RunView,
+    locale: Locale,
+    actions: &mut Vec<UiAction>,
+) {
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(translate(locale, "gui.overview.dual.title", &[]))
+                    .size(FONT_TITLE)
+                    .strong()
+                    .color(p.text_primary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .link(format!(
+                        "{} →",
+                        translate(locale, "gui.overview.dual.diag_link", &[])
+                    ))
+                    .clicked()
+                {
+                    actions.push(UiAction::SwitchTab(ActiveTab::Guard));
+                }
+            });
+        });
+        ui.add_space(SPACE_2);
+
+        if run.has_inherited_results() {
+            render_pill(
+                ui,
+                &translate(locale, "gui.overview.dual.includes_history", &[]),
+                p.info_fg,
+                p.info_bg,
+                p.info_fg,
+            );
+            ui.add_space(SPACE_2);
+        }
+
+        let rows = run.ordered_results();
+        let total = rows.len().max(1);
+        let v4_n = rows
+            .iter()
+            .filter(|r| {
+                r.path.observed_family == Some(ObservedFamily::V4)
+                    || r.transport
+                        .attempts
+                        .iter()
+                        .any(|a| a.family == AttemptFamily::V4 && a.http_status.is_some())
+            })
+            .count();
+        let v6_n = rows
+            .iter()
+            .filter(|r| {
+                r.path.observed_family == Some(ObservedFamily::V6)
+                    || r.transport
+                        .attempts
+                        .iter()
+                        .any(|a| a.family == AttemptFamily::V6)
+            })
+            .count();
+
+        for (family, desc_key, count, bar_id, bar_col) in [
+            (
+                "IPv4",
+                "gui.overview.dual.responded",
+                v4_n,
+                "dual_v4_bar",
+                p.accent,
+            ),
+            (
+                "IPv6",
+                "gui.overview.dual.recorded",
+                v6_n,
+                "dual_v6_bar",
+                p.nav_purple,
+            ),
+        ] {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(family)
+                        .monospace()
+                        .strong()
+                        .size(FONT_META)
+                        .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new(translate(locale, desc_key, &[]))
+                        .size(FONT_META)
+                        .color(p.text_muted),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{count} / {}", rows.len()))
+                            .monospace()
+                            .strong()
+                            .size(FONT_META)
+                            .color(p.text_secondary),
+                    );
+                });
+            });
+            ui.add_space(4.0);
+            render_animated_bar(
+                ui,
+                ui.make_persistent_id(bar_id),
+                (count as f32) / (total as f32),
+                7.0,
+                bar_col,
+                p.border_subtle,
+            );
+            ui.add_space(SPACE_3);
+        }
+    });
+}
+
+/// 兼容旧入口：保留双卡并排包装（如外部单测直接调用）。
+pub fn verdict_donut_and_dual_stack(
+    ui: &mut Ui,
+    p: Palette,
+    run: &RunView,
+    _state: &AppState,
+    theme: ThemeMode,
+    locale: Locale,
+    actions: &mut Vec<UiAction>,
+) {
+    if ui.available_width() < 760.0 {
+        verdict_donut_card(ui, p, run, theme, locale, true, actions);
+        ui.add_space(SPACE_4);
+        dual_stack_paths_card(ui, p, run, locale, actions);
+    } else {
+        spaced_columns(ui, 2, SPACE_4, |col_ui, idx| {
+            if idx == 0 {
+                verdict_donut_card(col_ui, p, run, theme, locale, true, actions);
+            } else {
+                dual_stack_paths_card(col_ui, p, run, locale, actions);
+            }
+        });
+    }
+}
+
+const KEY_SERVICE_IDS: &[&str] = &[
+    "google.gemini",
+    "google.one",
+    "google.youtube",
+    "google.home",
+    "google.drive",
+    "google.play",
+    "google.books",
+];
+
+/// 概览「服务观测」卡片（与原型 `servicesPanel` 对齐：品牌矢量图标 + 9 态徽章 + 资格说明入口 + 摘要 + 来源 + 箭头）。
 #[allow(clippy::too_many_arguments)]
 pub fn service_observations_card(
     ui: &mut Ui,
@@ -913,65 +1343,156 @@ pub fn service_observations_card(
         .copied()
         .filter(|r| !run.is_inherited_result(&r.target))
         .collect();
+    let key_rows: Vec<_> = KEY_SERVICE_IDS
+        .iter()
+        .filter_map(|id| all_rows.iter().copied().find(|r| r.target == *id))
+        .collect();
 
-    if *active_tab == OverviewServiceTab::Review && review_rows.is_empty() && !all_rows.is_empty() {
+    if (*active_tab == OverviewServiceTab::Review && review_rows.is_empty() && !all_rows.is_empty())
+        || (*active_tab == OverviewServiceTab::KeyServices && key_rows.is_empty())
+    {
         *active_tab = OverviewServiceTab::All;
     }
 
     let shown = match *active_tab {
         OverviewServiceTab::Review => &review_rows,
         OverviewServiceTab::Fresh => &fresh_rows,
+        OverviewServiceTab::KeyServices => &key_rows,
         OverviewServiceTab::All => &all_rows,
     };
 
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
+        // 顶部标题与「服务矩阵 →」
+        ui.horizontal(|ui| {
             ui.label(
                 RichText::new(translate(locale, "gui.overview.services.title", &[]))
                     .size(FONT_TITLE)
                     .strong()
                     .color(p.text_primary),
             );
-            ui.add_space(SPACE_2);
-            for (tab, key, count) in [
-                (
-                    OverviewServiceTab::Review,
-                    "gui.overview.services.tab_review",
-                    review_rows.len(),
-                ),
-                (
-                    OverviewServiceTab::Fresh,
-                    "gui.overview.services.tab_fresh",
-                    fresh_rows.len(),
-                ),
-                (
-                    OverviewServiceTab::All,
-                    "gui.overview.services.tab_all",
-                    all_rows.len(),
-                ),
-            ] {
-                let lbl = format!("{} ({count})", translate(locale, key, &[]));
-                if ui.selectable_label(*active_tab == tab, lbl).clicked() {
-                    *active_tab = tab;
-                }
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .link(translate(locale, "gui.overview.services.all_link", &[]))
+                    .link(format!(
+                        "{} →",
+                        translate(locale, "gui.overview.services.all_link", &[])
+                    ))
                     .clicked()
                 {
                     actions.push(UiAction::SwitchTab(ActiveTab::Services));
                 }
             });
         });
+
         ui.add_space(SPACE_2);
 
-        for (idx, row) in shown.iter().take(6).enumerate() {
+        // 原型风格下划线子页签栏
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(SPACE_3, SPACE_1);
+            let mut tabs = vec![
+                (
+                    OverviewServiceTab::Review,
+                    "gui.overview.services.tab_review",
+                    Some(review_rows.len()),
+                ),
+                (
+                    OverviewServiceTab::Fresh,
+                    "gui.overview.services.tab_fresh",
+                    Some(fresh_rows.len()),
+                ),
+            ];
+            if !key_rows.is_empty() {
+                tabs.push((
+                    OverviewServiceTab::KeyServices,
+                    "gui.overview.services.tab_key",
+                    None,
+                ));
+            }
+            tabs.push((
+                OverviewServiceTab::All,
+                "gui.overview.services.tab_all",
+                Some(all_rows.len()),
+            ));
+
+            for (tab, key, count_opt) in tabs {
+                let selected = *active_tab == tab;
+                let text = match count_opt {
+                    Some(c) => format!("{}  {c}", translate(locale, key, &[])),
+                    None => translate(locale, key, &[]),
+                };
+                let resp = ui.add(
+                    egui::Button::new(RichText::new(text).size(13.0).strong().color(if selected {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    }))
+                    .fill(if selected {
+                        p.accent_soft
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::NONE)
+                    .rounding(Rounding::same(6.0)),
+                );
+                if selected {
+                    let r = resp.rect;
+                    ui.painter().line_segment(
+                        [
+                            pos2(r.left() + 4.0, r.bottom()),
+                            pos2(r.right() - 4.0, r.bottom()),
+                        ],
+                        Stroke::new(2.0_f32, p.accent),
+                    );
+                }
+                if resp.clicked() {
+                    *active_tab = tab;
+                }
+            }
+        });
+
+        ui.add_space(SPACE_2);
+
+        // 表头分隔带（与原型 `.svc-caption` 一致）
+        egui::Frame::none()
+            .fill(p.table_head_bg)
+            .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            .rounding(Rounding::same(6.0))
+            .inner_margin(Margin::symmetric(SPACE_3, 6.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if locale == Locale::EnUs {
+                            "Service  ·  Verdict  ·  Observation"
+                        } else {
+                            "服务  ·  判定  ·  观测摘要"
+                        })
+                        .size(11.5)
+                        .color(p.text_muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(if locale == Locale::EnUs {
+                                "Source"
+                            } else {
+                                "来源"
+                            })
+                            .size(11.5)
+                            .color(p.text_muted),
+                        );
+                    });
+                });
+            });
+
+        ui.add_space(SPACE_1);
+
+        let limit = 7usize;
+        for (idx, row) in shown.iter().take(limit).enumerate() {
             if idx > 0 {
                 ui.add_space(SPACE_1);
             }
-            let src_tag = if run.is_inherited_result(&row.target) {
+            let inherited = run.is_inherited_result(&row.target);
+            let src_tag = if inherited {
                 let src_id = run.source_run_id_for(&row.target);
                 let src_ord = state
                     .run_ordinal(src_id)
@@ -984,38 +1505,115 @@ pub fn service_observations_card(
                 translate(locale, "gui.overview.services.tab_fresh", &[])
             };
 
-            let row_resp = egui::Frame::none()
-                .fill(p.card_alt)
-                .stroke(Stroke::new(1.0_f32, p.border_subtle))
+            let row_id = ui.make_persistent_id(("svc_obs_row", &row.target));
+            let was_hovered: bool = ui.ctx().data(|d| d.get_temp(row_id)).unwrap_or(false);
+            let mut elig_clicked = false;
+
+            let frame_resp = egui::Frame::none()
+                .fill(if was_hovered {
+                    p.surface_hover
+                } else {
+                    p.card_alt
+                })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if was_hovered {
+                        p.border_hover.gamma_multiply(0.6)
+                    } else {
+                        p.border_subtle
+                    },
+                ))
                 .rounding(Rounding::same(RADIUS_MD))
                 .inner_margin(Margin::symmetric(SPACE_3, SPACE_2))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
-                        ui.label(
-                            RichText::new(service_name(&row.target))
-                                .size(FONT_BODY)
-                                .strong()
-                                .color(p.text_primary),
-                        );
-                        render_state_badge(ui, row.state, theme, locale, false);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(row_summary(row, locale))
-                                    .size(FONT_META)
-                                    .color(p.text_secondary),
-                            )
-                            .wrap(),
-                        );
-                        ui.label(RichText::new(src_tag).size(FONT_META).color(p.text_muted));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_2;
+                        // 矢量品牌图标
+                        paint_service_brand_icon(ui, &row.target, 28.0, p);
+
+                        // 名称 + 地区码 + 状态 + 摘要 + 资格说明
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(SPACE_2, 2.0);
+                                ui.label(
+                                    RichText::new(service_name(&row.target))
+                                        .size(FONT_BODY)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                if let Some(cc) = &row.service_observed.observed_country {
+                                    render_pill(ui, cc, p.info_fg, p.info_bg, p.info_fg);
+                                }
+                                render_state_badge(ui, row.state, theme, locale, false);
+                                if !row.eligibility_notes.is_empty() {
+                                    let elig_lbl = if locale == Locale::EnUs {
+                                        format!("Eligibility ({})", row.eligibility_notes.len())
+                                    } else {
+                                        format!("资格说明 ({})", row.eligibility_notes.len())
+                                    };
+                                    if render_pill(ui, &elig_lbl, p.accent, p.accent_soft, p.accent)
+                                        .clicked()
+                                    {
+                                        elig_clicked = true;
+                                    }
+                                }
+                            });
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(row_summary(row, locale))
+                                        .size(FONT_META)
+                                        .color(p.text_secondary),
+                                )
+                                .wrap(),
+                            );
+                        });
+
+                        // 右侧来源标签 + 箭头
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new("→").size(FONT_META).color(if was_hovered {
+                                p.accent
+                            } else {
+                                p.text_muted
+                            }));
+                            ui.label(RichText::new(src_tag).size(11.5).color(if inherited {
+                                p.text_muted
+                            } else {
+                                p.accent
+                            }));
+                        });
                     });
                 })
                 .response
                 .interact(Sense::click());
-            if row_resp.clicked() {
+
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(row_id, frame_resp.hovered()));
+            if frame_resp.clicked() || elig_clicked {
                 actions.push(UiAction::SelectTarget(row.target.clone()));
             }
+        }
+
+        if shown.len() > limit {
+            ui.add_space(SPACE_2);
+            ui.horizontal(|ui| {
+                let more_lbl = format!(
+                    "{} →",
+                    translate(
+                        locale,
+                        "gui.overview.services.see_all",
+                        &[&shown.len().to_string()]
+                    )
+                );
+                if ui.link(more_lbl).clicked() {
+                    let bucket = match *active_tab {
+                        OverviewServiceTab::Review => ServiceFilterBucket::Attention,
+                        _ => ServiceFilterBucket::All,
+                    };
+                    actions.push(UiAction::JumpToServiceBucket(bucket));
+                }
+            });
         }
     });
 }

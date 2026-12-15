@@ -13,6 +13,7 @@ pub mod ai_bridge_host;
 pub mod app;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod app_icon;
+pub mod brand_icons;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod commands;
 #[cfg(not(target_arch = "wasm32"))]

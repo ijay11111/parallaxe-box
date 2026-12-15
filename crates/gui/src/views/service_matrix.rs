@@ -2352,6 +2352,9 @@ pub fn render(
                                             ));
                                         }
                                     }
+                                    crate::brand_icons::paint_service_brand_icon(
+                                        ui, &r.target, 22.0, p,
+                                    );
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(service_name(&r.target))
@@ -2736,6 +2739,9 @@ pub fn render(
                                                         );
                                                     }
                                                 }
+                                                crate::brand_icons::paint_service_brand_icon(
+                                                    ui, &r.target, 24.0, p,
+                                                );
                                                 let lbl_resp = ui.add(
                                                     egui::Label::new(
                                                         RichText::new(service_name(&r.target))
