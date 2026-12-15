@@ -178,10 +178,16 @@ pub struct ParallaxeGuiApp {
     /// beta3 G5：Ctrl/Cmd+K 统一快速跳转对话框状态。
     finder_open: bool,
     finder_query: String,
+    finder_selected_idx: usize,
     /// beta3 G5：总览页「服务观测」卡片子页签状态。
     overview_service_tab: overview_normal::OverviewServiceTab,
+    /// beta3 L2：覆盖明细页 6 筛选页签 + 搜索 + 分页状态。
+    coverage_view: coverage_panel::CoverageViewState,
     /// beta3 返工 A：尊重减少动效偏好（开启后关闭地球流光与页面淡入，保留静态展示）。
     reduced_motion: bool,
+    /// beta3 返工 C：205ms ease-out 页面切换淡入计时器。
+    last_rendered_tab: ActiveTab,
+    tab_transition_start: Option<f64>,
     draft: Option<PlanDraft>,
     show_ip: bool,
     address_rows: String,
@@ -337,8 +343,12 @@ impl ParallaxeGuiApp {
             active_tab: ActiveTab::Overview,
             finder_open: false,
             finder_query: String::new(),
+            finder_selected_idx: 0,
             overview_service_tab: overview_normal::OverviewServiceTab::default(),
+            coverage_view: coverage_panel::CoverageViewState::default(),
             reduced_motion: false,
+            last_rendered_tab: ActiveTab::Overview,
+            tab_transition_start: None,
             draft: None,
             show_ip: false,
             address_rows: String::new(),
@@ -2546,7 +2556,7 @@ impl ParallaxeGuiApp {
                         });
                     });
 
-                    // 分组 1：核心诊断（同组内 4px，组间 20px，严格遵循 4/8 间距从属规则）
+                    // 分组 1：核心诊断（工作台主入口 + 服务矩阵需复核角标 + 覆盖明细 + 处置中心）
                     ui.add_space(SPACE_5);
                     top_bar::sidebar_group_label(
                         ui,
@@ -2554,24 +2564,47 @@ impl ParallaxeGuiApp {
                         &translate(locale, "gui.nav.group.core", &[]),
                     );
                     ui.spacing_mut().item_spacing.y = SPACE_1;
-                    for (tab, label_key) in [
-                        (ActiveTab::Overview, "gui.nav.dashboard"),
-                        (ActiveTab::Guard, "gui.nav.guard_center"),
+                    let attention_badge = self.state.active_run().and_then(|r| {
+                        if r.running {
+                            None
+                        } else {
+                            let c = r.state_counts();
+                            let n =
+                                c.definite_anomalies() + c.conflict + c.unknown + c.signal_stale;
+                            (n > 0).then_some(n)
+                        }
+                    });
+                    for (tab, label_text, badge) in [
+                        (
+                            ActiveTab::Overview,
+                            translate(locale, "gui.nav.dashboard", &[]),
+                            None,
+                        ),
+                        (
+                            ActiveTab::Services,
+                            ActiveTab::Services.label_localized(locale),
+                            attention_badge,
+                        ),
+                        (
+                            ActiveTab::Coverage,
+                            ActiveTab::Coverage.label_localized(locale),
+                            None,
+                        ),
+                        (
+                            ActiveTab::Guard,
+                            translate(locale, "gui.nav.guard_center", &[]),
+                            None,
+                        ),
                     ] {
-                        let current = self.active_tab == tab
-                            || (tab == ActiveTab::Overview
-                                && matches!(
-                                    self.active_tab,
-                                    ActiveTab::Services | ActiveTab::Coverage
-                                ));
-                        let lbl = translate(locale, label_key, &[]);
-                        if top_bar::sidebar_nav(
+                        let current = self.active_tab == tab;
+                        if top_bar::sidebar_nav_with_badge(
                             ui,
                             p,
                             tab_icon(tab),
-                            &lbl,
+                            &label_text,
                             current && !self.catalog_drawer_open,
                             ui.available_width(),
+                            badge,
                         )
                         .clicked()
                         {
@@ -2674,6 +2707,27 @@ impl ParallaxeGuiApp {
                     }
 
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing.y = SPACE_1;
+                        ui.horizontal(|ui| {
+                            ui.add_space(SPACE_2);
+                            let ver_lbl = format!("beta.3 · {}", parallaxe_core::BUILD_COMMIT);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(ver_lbl)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(p.text_muted),
+                                    )
+                                    .fill(p.card_alt)
+                                    .stroke(egui::Stroke::new(0.8_f32, p.border_subtle))
+                                    .rounding(egui::Rounding::same(6.0)),
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleAboutModal);
+                            }
+                        });
                         ui.horizontal(|ui| {
                             ui.add_space(SPACE_2);
                             ui.label(
@@ -2751,7 +2805,14 @@ impl ParallaxeGuiApp {
                 egui::Stroke::new(1.0_f32, p.border_subtle),
             );
         }
-        egui::CentralPanel::default()
+        // beta3 返工 C：205ms ease-out 页面切换淡入计时器（尊重 reduced_motion）
+        if self.active_tab != self.last_rendered_tab {
+            self.last_rendered_tab = self.active_tab;
+            if !self.reduced_motion {
+                self.tab_transition_start = Some(ctx.input(|i| i.time));
+            }
+        }
+        let central_resp = egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(p.canvas).inner_margin(
                 if ctx.screen_rect().width() < 380.0 {
                     egui::Margin::symmetric(SPACE_2, SPACE_3)
@@ -2778,6 +2839,24 @@ impl ParallaxeGuiApp {
                     return;
                 }
                 if self.catalog_drawer_open {
+                    let scope_lbl = check_panel::active_scope_display(
+                        &self.registry,
+                        self.scope_mode,
+                        &self.selected_profile,
+                        &self.checked_targets,
+                        locale,
+                    );
+                    let routing_lbl = if self.ipv4_only {
+                        if locale == Locale::EnUs {
+                            "IPv4 only"
+                        } else {
+                            "仅 IPv4"
+                        }
+                    } else if locale == Locale::EnUs {
+                        "Default network"
+                    } else {
+                        "默认网络"
+                    };
                     target_tree::render(
                         ui,
                         &self.registry,
@@ -2785,6 +2864,8 @@ impl ParallaxeGuiApp {
                         effective_theme,
                         &mut self.checked_targets,
                         &mut self.tree_filter,
+                        &scope_lbl,
+                        routing_lbl,
                         self.show_technical_details,
                         &mut actions,
                     );
@@ -3159,7 +3240,34 @@ impl ParallaxeGuiApp {
                 });
             self.about_modal_open = keep_about_open;
         }
-        // beta3 G5：Ctrl+K / Cmd+K 统一快速跳转弹窗
+        // beta3 返工 C：205ms ease-out 页面切换淡入覆盖层（完成后自动停止重绘，零后台消耗）
+        if !self.reduced_motion {
+            if let Some(start) = self.tab_transition_start {
+                let elapsed = (ctx.input(|i| i.time) - start).max(0.0);
+                const FADE_SEC: f64 = 0.205;
+                if elapsed < FADE_SEC {
+                    let t = (elapsed / FADE_SEC) as f32;
+                    let ease_out = 1.0 - (1.0 - t).powi(3);
+                    let veil_alpha = ((1.0 - ease_out) * 0.34).clamp(0.0, 0.34);
+                    let veil_col = p.canvas.gamma_multiply(veil_alpha);
+                    ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("page_fade_transition"),
+                    ))
+                    .rect_filled(
+                        central_resp.response.rect,
+                        egui::Rounding::ZERO,
+                        veil_col,
+                    );
+                    if ctx.input(|i| i.focused) {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                    }
+                } else {
+                    self.tab_transition_start = None;
+                }
+            }
+        }
+        // beta3 G5：Ctrl+K / Cmd+K 统一快速跳转弹窗（支持 ↑ ↓ 选择、Enter 打开、Esc 关闭）
         if self.finder_open {
             render_modal_scrim(ctx, "finder_modal_scrim", p);
             let screen = ctx.screen_rect();
@@ -3227,6 +3335,35 @@ impl ParallaxeGuiApp {
                         .map(|e| e.id().to_string())
                         .collect();
 
+                    let total_hits = matched_pages.len() + matched_targets.len();
+                    if total_hits > 0 {
+                        if self.finder_selected_idx >= total_hits {
+                            self.finder_selected_idx = 0;
+                        }
+                        if ctx.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
+                            self.finder_selected_idx = (self.finder_selected_idx + 1) % total_hits;
+                        } else if ctx.input(|i| i.key_pressed(egui::Key::ArrowUp)) {
+                            self.finder_selected_idx =
+                                (self.finder_selected_idx + total_hits - 1) % total_hits;
+                        } else if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if self.finder_selected_idx < matched_pages.len() {
+                                actions.push(UiAction::SwitchTab(
+                                    matched_pages[self.finder_selected_idx],
+                                ));
+                                actions.push(UiAction::CloseFinder);
+                            } else {
+                                let tid = matched_targets
+                                    [self.finder_selected_idx - matched_pages.len()]
+                                .clone();
+                                actions.push(UiAction::SelectTarget(tid));
+                                actions.push(UiAction::SwitchTab(ActiveTab::Services));
+                                actions.push(UiAction::CloseFinder);
+                            }
+                        }
+                    } else {
+                        self.finder_selected_idx = 0;
+                    }
+
                     egui::ScrollArea::vertical()
                         .id_salt("finder_results_scroll")
                         .auto_shrink([false, false])
@@ -3251,10 +3388,11 @@ impl ParallaxeGuiApp {
                                     .color(p.text_muted),
                                 );
                                 ui.add_space(SPACE_1);
-                                for tab in &matched_pages {
+                                for (idx, tab) in matched_pages.iter().enumerate() {
+                                    let picked = self.finder_selected_idx == idx;
                                     if ui
                                         .selectable_label(
-                                            self.active_tab == *tab,
+                                            picked || self.active_tab == *tab,
                                             tab.label_localized(locale),
                                         )
                                         .clicked()
@@ -3277,9 +3415,19 @@ impl ParallaxeGuiApp {
                                     .color(p.text_muted),
                                 );
                                 ui.add_space(SPACE_1);
-                                for tid in &matched_targets {
+                                for (t_idx, tid) in matched_targets.iter().enumerate() {
+                                    let picked =
+                                        self.finder_selected_idx == matched_pages.len() + t_idx;
                                     let lbl = service_matrix::service_name(tid);
-                                    if ui.selectable_label(false, lbl).clicked() {
+                                    let clicked = ui
+                                        .horizontal(|ui| {
+                                            crate::brand_icons::paint_service_brand_icon(
+                                                ui, tid, 18.0, p,
+                                            );
+                                            ui.selectable_label(picked, lbl).clicked()
+                                        })
+                                        .inner;
+                                    if clicked {
                                         actions.push(UiAction::SelectTarget(tid.clone()));
                                         actions.push(UiAction::SwitchTab(ActiveTab::Services));
                                         actions.push(UiAction::CloseFinder);
@@ -3287,6 +3435,12 @@ impl ParallaxeGuiApp {
                                 }
                             }
                         });
+                    ui.add_space(SPACE_2);
+                    ui.label(
+                        RichText::new(translate(locale, "gui.finder.kb_hint", &[]))
+                            .size(11.0)
+                            .color(p.text_muted),
+                    );
                 });
             self.finder_open = keep_finder_open;
             if !self.finder_open {
@@ -3551,6 +3705,15 @@ impl ParallaxeGuiApp {
                             {
                                 actions.push(UiAction::SwitchTab(ActiveTab::Guard));
                             }
+                        }
+                        // L5：总览与服务结果页顶部轮次选择器（多轮或已有运行时显示）
+                        if self.state.run_order.len() > 1 {
+                            let picker_id = if self.active_tab == ActiveTab::Overview {
+                                "overview_run_picker"
+                            } else {
+                                "services_run_picker"
+                            };
+                            top_bar::run_picker_combo(ui, &self.state, locale, picker_id, actions);
                         }
                     });
                 } else if self.active_tab == ActiveTab::Guard && self.draft.is_none() {
@@ -3931,10 +4094,12 @@ impl ParallaxeGuiApp {
             }
             ActiveTab::Coverage => coverage_panel::render(
                 ui,
+                &self.registry,
                 &self.state,
                 effective_theme,
                 spec.tier,
                 &mut self.only_selected_uncovered,
+                &mut self.coverage_view,
                 actions,
             ),
             ActiveTab::Guard => {

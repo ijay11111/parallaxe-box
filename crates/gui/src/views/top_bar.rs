@@ -148,13 +148,14 @@ pub fn title(
                 let w_lz = seg_w(&locale_zh_lbl, false);
                 let w_le = seg_w(&locale_en_lbl, false);
                 let show_finder_btn = screen_w >= 960.0;
-                let finder_lbl = if screen_w >= 1160.0 {
-                    format!("{}  Ctrl+K", translate(locale, "gui.top.finder", &[]))
-                } else {
-                    translate(locale, "gui.top.finder", &[])
-                };
+                let finder_text = translate(locale, "gui.top.finder_placeholder", &[]);
+                let show_kbd = screen_w >= 1160.0;
                 let w_finder = if show_finder_btn {
-                    seg_w(&finder_lbl, true) + 8.0
+                    if show_kbd {
+                        (seg_w(&finder_text, true) + 64.0).clamp(180.0, 232.0)
+                    } else {
+                        (seg_w(&finder_text, true) + 14.0).clamp(112.0, 152.0)
+                    }
                 } else {
                     0.0
                 };
@@ -203,28 +204,74 @@ pub fn title(
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
 
-                // 桌面顶栏 Ctrl+K 快速跳转按钮
+                // 桌面顶栏搜索框视觉（与原型 `.finder` 对齐：🔍 搜索服务或功能 + Ctrl K 键帽）
                 if show_finder_btn {
-                    egui::Frame::none()
-                        .fill(p.canvas)
-                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
-                        .rounding(Rounding::same(RADIUS_MD))
-                        .inner_margin(Margin::same(SPACE_1))
-                        .show(ui, |ui| {
-                            if top_segment(
-                                ui,
-                                p,
-                                Some(IconKind::Search),
-                                &finder_lbl,
-                                false,
-                                w_finder - 8.0,
-                            )
-                            .on_hover_text(translate(locale, "gui.finder.placeholder", &[]))
-                            .clicked()
-                            {
-                                actions.push(UiAction::ToggleFinder);
-                            }
-                        });
+                    let (f_rect, f_resp) =
+                        ui.allocate_exact_size(vec2(w_finder, 32.0), Sense::click());
+                    let hovered = f_resp.hovered();
+                    let p_f = ui.painter();
+                    p_f.rect_filled(
+                        f_rect,
+                        Rounding::same(RADIUS_MD),
+                        if hovered { p.surface_hover } else { p.canvas },
+                    );
+                    p_f.rect_stroke(
+                        f_rect,
+                        Rounding::same(RADIUS_MD),
+                        Stroke::new(1.0_f32, if hovered { p.border_hover } else { p.border }),
+                    );
+                    paint_icon(
+                        p_f,
+                        Rect::from_center_size(
+                            pos2(f_rect.left() + 14.0, f_rect.center().y),
+                            vec2(13.0, 13.0),
+                        ),
+                        IconKind::Search,
+                        if hovered { p.accent } else { p.text_muted },
+                    );
+                    let text_clip = p_f.with_clip_rect(Rect::from_min_max(
+                        pos2(f_rect.left() + 26.0, f_rect.top()),
+                        pos2(
+                            f_rect.right() - if show_kbd { 54.0 } else { 8.0 },
+                            f_rect.bottom(),
+                        ),
+                    ));
+                    text_clip.text(
+                        pos2(f_rect.left() + 28.0, f_rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &finder_text,
+                        FontId::proportional(FONT_META),
+                        if hovered {
+                            p.text_primary
+                        } else {
+                            p.text_muted
+                        },
+                    );
+                    if show_kbd {
+                        let kbd_rect = Rect::from_min_max(
+                            pos2(f_rect.right() - 48.0, f_rect.center().y - 9.0),
+                            pos2(f_rect.right() - 7.0, f_rect.center().y + 9.0),
+                        );
+                        p_f.rect_filled(kbd_rect, Rounding::same(4.0), p.card_alt);
+                        p_f.rect_stroke(
+                            kbd_rect,
+                            Rounding::same(4.0),
+                            Stroke::new(0.8_f32, p.border_subtle),
+                        );
+                        p_f.text(
+                            kbd_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "Ctrl K",
+                            FontId::monospace(10.0),
+                            p.text_secondary,
+                        );
+                    }
+                    if f_resp
+                        .on_hover_text(translate(locale, "gui.finder.placeholder", &[]))
+                        .clicked()
+                    {
+                        actions.push(UiAction::ToggleFinder);
+                    }
                 }
 
                 // 顶栏常驻分组 1：密度分段胶囊（完整 / 极简）
@@ -838,4 +885,166 @@ pub fn run_context_bar(
         egui::Id::new("run_context_bar_border"),
     ))
     .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, p.border));
+}
+
+/// 侧栏导航项（带可选右侧计数角标，如「服务矩阵」的需复核计数）。
+pub fn sidebar_nav_with_badge(
+    ui: &mut Ui,
+    p: Palette,
+    kind: IconKind,
+    label: &str,
+    selected: bool,
+    width: f32,
+    badge_count: Option<usize>,
+) -> egui::Response {
+    let resp = sidebar_nav(ui, p, kind, label, selected, width);
+    if let Some(n) = badge_count.filter(|&c| c > 0) {
+        let r = resp.rect;
+        let pill_w = if n >= 100 { 28.0 } else { 22.0 };
+        let badge_rect = Rect::from_min_max(
+            pos2(r.right() - pill_w - 8.0, r.center().y - 9.0),
+            pos2(r.right() - 8.0, r.center().y + 9.0),
+        );
+        ui.painter()
+            .rect_filled(badge_rect, Rounding::same(9.0), p.warning_bg);
+        ui.painter().rect_stroke(
+            badge_rect,
+            Rounding::same(9.0),
+            Stroke::new(0.8_f32, p.warning_fg.gamma_multiply(0.6)),
+        );
+        ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            n.to_string(),
+            FontId::monospace(10.5),
+            p.warning_fg,
+        );
+    }
+    resp
+}
+
+/// L5：通用轮次选择器（用于总览、服务结果与覆盖明细页顶部，随时切换任意已记录轮次）。
+pub fn run_picker_combo(
+    ui: &mut Ui,
+    state: &crate::state::AppState,
+    locale: Locale,
+    id_salt: &str,
+    actions: &mut Vec<UiAction>,
+) {
+    if state.run_order.is_empty() {
+        return;
+    }
+    let active_id = state.active_run_id.as_deref().unwrap_or("");
+    let format_run = |rid: &str, ord: usize| -> String {
+        let kind = state.runs.get(rid).map_or("", |rv| {
+            if rv.is_fixture {
+                if locale == Locale::EnUs {
+                    "Fixture"
+                } else {
+                    "离线示例"
+                }
+            } else if rv.imported {
+                if locale == Locale::EnUs {
+                    "Imported"
+                } else {
+                    "导入报告"
+                }
+            } else if locale == Locale::EnUs {
+                "Local"
+            } else {
+                "本机检测"
+            }
+        });
+        translate(
+            locale,
+            "gui.run_picker.label",
+            &[&format!("{ord:02}"), kind],
+        )
+    };
+    let active_ord = state
+        .run_order
+        .iter()
+        .position(|x| x == active_id)
+        .map(|i| i + 1)
+        .unwrap_or(state.run_order.len());
+    let selected_text = format_run(active_id, active_ord);
+
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(selected_text)
+        .width(172.0)
+        .show_ui(ui, |ui| {
+            for (rev_idx, rid) in state.run_order.iter().rev().enumerate() {
+                let ord = state.run_order.len() - rev_idx;
+                let lbl = format_run(rid, ord);
+                if ui.selectable_label(rid == active_id, lbl).clicked() {
+                    actions.push(UiAction::SelectRun(rid.clone()));
+                }
+            }
+        });
+}
+
+/// L4：通用长列表分页器（结果 35 项 / 覆盖 28 项 / 目录 24 项一页，切页保持勾选与筛选状态）。
+pub fn render_pager(
+    ui: &mut Ui,
+    p: Palette,
+    page: &mut usize,
+    total_items: usize,
+    page_size: usize,
+    locale: Locale,
+) {
+    let total_pages = total_items.div_ceil(page_size.max(1)).max(1);
+    if *page >= total_pages {
+        *page = total_pages - 1;
+    }
+    if total_pages <= 1 {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = SPACE_2;
+        if ui
+            .add_enabled(
+                *page > 0,
+                egui::Button::new(
+                    RichText::new(translate(locale, "gui.pager.prev", &[]))
+                        .size(FONT_META)
+                        .color(p.text_primary),
+                )
+                .fill(p.card_alt)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(RADIUS_SM)),
+            )
+            .clicked()
+        {
+            *page = page.saturating_sub(1);
+        }
+        ui.label(
+            RichText::new(translate(
+                locale,
+                "gui.pager.status",
+                &[
+                    &(*page + 1).to_string(),
+                    &total_pages.to_string(),
+                    &total_items.to_string(),
+                ],
+            ))
+            .size(FONT_META)
+            .color(p.text_secondary),
+        );
+        if ui
+            .add_enabled(
+                *page + 1 < total_pages,
+                egui::Button::new(
+                    RichText::new(translate(locale, "gui.pager.next", &[]))
+                        .size(FONT_META)
+                        .color(p.text_primary),
+                )
+                .fill(p.card_alt)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .rounding(Rounding::same(RADIUS_SM)),
+            )
+            .clicked()
+        {
+            *page = (*page + 1).min(total_pages - 1);
+        }
+    });
 }

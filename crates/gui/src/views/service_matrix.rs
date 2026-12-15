@@ -1609,18 +1609,83 @@ pub fn render(
         return;
     };
 
+    let only_inherited_id = ui.make_persistent_id(("matrix_only_inherited", run.run_id.as_str()));
+    let mut only_inherited: bool = ui
+        .ctx()
+        .data(|d| d.get_temp(only_inherited_id))
+        .unwrap_or(false);
+
+    // L1：结果页顶部「来源提示条」（局部重测 / 含历史保留结果时，显式交代本轮新记录 vs 保留历史及来源轮次 + 「按来源查看」）
+    if show_stat_cards && (run.reprobe_from.is_some() || run.has_inherited_results()) {
+        let total_res = run.ordered_results().len();
+        let inherited_n = run.inherited_count();
+        let fresh_n = total_res.saturating_sub(inherited_n);
+        let cur_ord = state
+            .run_ordinal(&run.run_id)
+            .map(|n| format!("{n:02}"))
+            .unwrap_or_else(|| "01".to_string());
+        let parent_ord = run
+            .reprobe_from
+            .as_deref()
+            .and_then(|pid| state.run_ordinal(pid))
+            .map(|n| format!("{n:02}"))
+            .unwrap_or_else(|| "—".to_string());
+        render_admonition(ui, p.info_bg, p.info_fg, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                ui.label(
+                    RichText::new(translate(
+                        locale,
+                        "gui.matrix.source_banner.title",
+                        &[&fresh_n.to_string(), &inherited_n.to_string()],
+                    ))
+                    .size(FONT_BODY)
+                    .strong()
+                    .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new(translate(
+                        locale,
+                        "gui.matrix.source_banner.runs",
+                        &[&cur_ord, &parent_ord],
+                    ))
+                    .size(FONT_META)
+                    .color(p.text_secondary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let btn_key = if only_inherited {
+                        "gui.matrix.source_banner.btn_all"
+                    } else {
+                        "gui.matrix.source_banner.btn_inherited"
+                    };
+                    if btn_outlined(ui, p, &translate(locale, btn_key, &[]), true).clicked() {
+                        only_inherited = !only_inherited;
+                        ui.ctx()
+                            .data_mut(|d| d.insert_temp(only_inherited_id, only_inherited));
+                    }
+                });
+            });
+        });
+        ui.add_space(SPACE_2);
+    }
+
     let mut rows: Vec<&ResultRecord> = state
         .filtered_results(run)
         .into_iter()
         .filter(|r| matches_group(&r.target))
+        .filter(|r| !only_inherited || run.is_inherited_result(&r.target))
         .collect();
     if state.sort_order == ServiceSortOrder::AttentionFirst && !run.running {
         rows.sort_by_key(|r| priority(r));
     }
 
-    let open_rows = filtered_open_rows(run, state, matches_group);
+    let open_rows = if only_inherited {
+        Vec::new()
+    } else {
+        filtered_open_rows(run, state, matches_group)
+    };
     let shown_count = rows.len() + open_rows.len();
-    let any_filter = state.has_active_filters() || group_filter.is_some();
+    let any_filter = state.has_active_filters() || group_filter.is_some() || only_inherited;
     let can_select_reprobe = !is_fixture_run;
     let can_launch_reprobe = !is_fixture_run && !is_running;
     let mut visible_selectable_ids: Vec<String> = Vec::with_capacity(shown_count);
@@ -1902,6 +1967,24 @@ pub fn render(
     let user_imp_lbl = translate(locale, "gui.matrix.user_imported", &[]);
     let selected_target_id = state.selected_target_id.clone();
 
+    // L4：长结果列表按 35 项/页分页（切页保留已选重测集合与筛选状态）
+    const RESULTS_PAGE_SIZE: usize = 35;
+    let page_mem_id = ui.make_persistent_id(("matrix_results_page", run.run_id.as_str()));
+    let mut results_page: usize = ui.ctx().data(|d| d.get_temp(page_mem_id)).unwrap_or(0);
+    let total_pages = shown_count.div_ceil(RESULTS_PAGE_SIZE).max(1);
+    if results_page >= total_pages {
+        results_page = total_pages - 1;
+    }
+    let page_start = results_page * RESULTS_PAGE_SIZE;
+    let page_end = (page_start + RESULTS_PAGE_SIZE).min(shown_count);
+    let r_len = rows.len();
+    let rows_slice_start = page_start.min(r_len);
+    let rows_slice_end = page_end.min(r_len);
+    let rows = &rows[rows_slice_start..rows_slice_end];
+    let open_slice_start = page_start.saturating_sub(r_len).min(open_rows.len());
+    let open_slice_end = page_end.saturating_sub(r_len).min(open_rows.len());
+    let open_rows = &open_rows[open_slice_start..open_slice_end];
+
     // 零准入在线运行：即使下方列出了全部已跳过目标，仍在顶部给出诚实说明与离线演示入口。
     if run.is_zero_admission_online() && rows.is_empty() {
         render_admonition(ui, p.info_bg, p.info_fg, |ui| {
@@ -1956,7 +2039,7 @@ pub fn render(
             Open(&'a str, OpenRow<'a>),
         }
         let mut entries: Vec<CardEntry<'_>> = rows.iter().copied().map(CardEntry::Result).collect();
-        for (tid, row) in &open_rows {
+        for (tid, row) in open_rows {
             entries.push(CardEntry::Open(tid, *row));
         }
 
@@ -2281,7 +2364,7 @@ pub fn render(
     ];
     let stacked = tier == ViewportTier::Narrow || ui.available_width() < 640.0;
     if stacked {
-        for (idx, r) in rows.into_iter().enumerate() {
+        for (idx, r) in rows.iter().enumerate() {
             if idx > 0 {
                 ui.add_space(SPACE_2);
             }
@@ -2474,7 +2557,7 @@ pub fn render(
                 }
             });
         }
-        for (tid, row) in &open_rows {
+        for (tid, row) in open_rows {
             ui.add_space(SPACE_2);
             let is_selected = selected_target_id.as_deref() == Some(*tid);
             let is_checked = can_select_reprobe && state.reprobe_selection.contains(*tid);
@@ -2666,7 +2749,7 @@ pub fn render(
                         });
 
                     // 数据行（点击整行打开右侧详情分栏；首列复选框仅切换重测勾选）
-                    for (idx, r) in rows.into_iter().enumerate() {
+                    for (idx, r) in rows.iter().enumerate() {
                         ui.push_id(&r.target, |ui| {
                             let is_selected =
                                 selected_target_id.as_deref() == Some(r.target.as_str());
@@ -3062,6 +3145,20 @@ pub fn render(
                     }
                 });
         });
+
+    if shown_count > RESULTS_PAGE_SIZE {
+        ui.add_space(SPACE_3);
+        crate::views::top_bar::render_pager(
+            ui,
+            p,
+            &mut results_page,
+            shown_count,
+            RESULTS_PAGE_SIZE,
+            locale,
+        );
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(page_mem_id, results_page));
+    }
 
     if let Some(id) = toggled_elig {
         state.toggle_eligibility_expanded(&id);
