@@ -318,6 +318,17 @@ pub fn render(
                 ui.add_space(SPACE_2);
                 ui.label(RichText::new(status).size(FONT_META).color(p.info_fg));
             }
+            if cfg!(target_os = "android") || ui.ctx().screen_rect().width() < 640.0 {
+                ui.add_space(SPACE_2);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(translate(locale, "gui.android.saf_hint", &[]))
+                            .size(FONT_META)
+                            .color(p.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
             if let Some((fmt, content)) = export_preview {
                 let char_count = content.chars().count();
                 let truncated = char_count > 6000;

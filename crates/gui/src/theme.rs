@@ -80,9 +80,11 @@ impl TableDensity {
 }
 
 /// 明暗主题模式（纯视觉维度，不改变布局结构或核心判定数据）。
+/// beta3 新增 `System` 作为默认值：自动跟随操作系统深浅色外观，手动选择 Dark/Light 后覆盖。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThemeMode {
     #[default]
+    System,
     Dark,
     Light,
 }
@@ -90,13 +92,52 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub fn toggle(self) -> Self {
         match self {
-            ThemeMode::Dark => ThemeMode::Light,
+            ThemeMode::System => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Dark => ThemeMode::System,
+        }
+    }
+
+    /// 按系统深浅色状态解析为具体的 `Dark` 或 `Light` 视觉模式。
+    pub fn resolve(self, system_dark: bool) -> Self {
+        match self {
+            ThemeMode::System => {
+                if system_dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            }
+            ThemeMode::Dark => ThemeMode::Dark,
+            ThemeMode::Light => ThemeMode::Light,
+        }
+    }
+
+    /// 读取 `egui::Context::system_theme()` 自动解析为 `Dark` 或 `Light`（无系统信号时默认深色）。
+    pub fn resolve_with_ctx(self, ctx: &Context) -> Self {
+        let system_dark = !matches!(ctx.system_theme(), Some(egui::Theme::Light));
+        self.resolve(system_dark)
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+
+    pub fn from_setting(raw: &str) -> Self {
+        match raw {
+            "light" => ThemeMode::Light,
+            "dark" => ThemeMode::Dark,
+            _ => ThemeMode::System,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            ThemeMode::System => "跟随系统",
             ThemeMode::Dark => "深色",
             ThemeMode::Light => "浅色",
         }
@@ -104,6 +145,7 @@ impl ThemeMode {
 
     pub fn label_localized(self, locale: Locale) -> String {
         match self {
+            ThemeMode::System => translate(locale, "gui.theme.system", &[]),
             ThemeMode::Dark => translate(locale, "gui.top.theme.dark", &[]),
             ThemeMode::Light => translate(locale, "gui.top.theme.light", &[]),
         }
@@ -176,6 +218,7 @@ pub struct Palette {
 impl Palette {
     pub fn for_theme(mode: ThemeMode) -> Self {
         match mode {
+            ThemeMode::System => Self::for_theme(ThemeMode::Dark),
             ThemeMode::Dark => Palette {
                 canvas: Color32::from_rgb(10, 16, 28),
                 sidebar: Color32::from_rgb(13, 21, 36),
@@ -269,7 +312,7 @@ impl StateBadge {
 /// 9 个顶层 `State` 的穷举徽章映射（禁用 `_ =>` 兜底；全部使用 BMP 通用符号，无豆腐块）。
 pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
     match (state, theme) {
-        (State::Ok, ThemeMode::Dark) => StateBadge {
+        (State::Ok, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "✓",
             zh_label: "正常",
@@ -291,7 +334,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(34, 197, 94),
             is_green: true,
         },
-        (State::ReachableOnly, ThemeMode::Dark) => StateBadge {
+        (State::ReachableOnly, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "●",
             zh_label: "仅可达",
@@ -313,7 +356,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(2, 132, 199),
             is_green: false,
         },
-        (State::Restricted, ThemeMode::Dark) => StateBadge {
+        (State::Restricted, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "!",
             zh_label: "受限",
@@ -335,7 +378,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(217, 119, 6),
             is_green: false,
         },
-        (State::Blocked, ThemeMode::Dark) => StateBadge {
+        (State::Blocked, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "×",
             zh_label: "阻断",
@@ -357,7 +400,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(220, 38, 38),
             is_green: false,
         },
-        (State::LocalPathError, ThemeMode::Dark) => StateBadge {
+        (State::LocalPathError, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "!",
             zh_label: "链路异常",
@@ -379,7 +422,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(225, 29, 72),
             is_green: false,
         },
-        (State::Conflict, ThemeMode::Dark) => StateBadge {
+        (State::Conflict, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "≠",
             zh_label: "信号冲突",
@@ -401,7 +444,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(234, 88, 12),
             is_green: false,
         },
-        (State::Unknown, ThemeMode::Dark) => StateBadge {
+        (State::Unknown, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "?",
             zh_label: "未知",
@@ -423,7 +466,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(148, 163, 184),
             is_green: false,
         },
-        (State::SignalStale, ThemeMode::Dark) => StateBadge {
+        (State::SignalStale, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "↻",
             zh_label: "规则失效",
@@ -445,7 +488,7 @@ pub fn state_badge(state: State, theme: ThemeMode) -> StateBadge {
             border: Color32::from_rgb(202, 138, 4),
             is_green: false,
         },
-        (State::Unsupported, ThemeMode::Dark) => StateBadge {
+        (State::Unsupported, ThemeMode::Dark | ThemeMode::System) => StateBadge {
             state,
             symbol: "—",
             zh_label: "不支持",
@@ -711,9 +754,10 @@ pub fn family_label(family: &str) -> &'static str {
 
 /// 应用主题到 egui Context（显式同步所有控件前景/背景，彻底杜绝深色下暗字不可见问题）。
 pub fn apply_theme(ctx: &Context, mode: ThemeMode) {
-    let p = Palette::for_theme(mode);
-    let mut visuals = match mode {
-        ThemeMode::Dark => Visuals::dark(),
+    let resolved = mode.resolve_with_ctx(ctx);
+    let p = Palette::for_theme(resolved);
+    let mut visuals = match resolved {
+        ThemeMode::Dark | ThemeMode::System => Visuals::dark(),
         ThemeMode::Light => Visuals::light(),
     };
     visuals.panel_fill = p.canvas;
@@ -809,42 +853,45 @@ pub fn install_cjk_fonts(ctx: &Context) {
     }
     ctx.set_fonts(fonts);
 
-    let candidates: &[&str] = &[
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        r"C:\Windows\Fonts\simsun.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
-    ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("cjk_system".to_owned(), FontData::from_owned(bytes));
-            fonts
-                .font_data
-                .insert("cjk_embedded".to_owned(), FontData::from_static(embedded));
-            fonts
-                .font_data
-                .insert("ui_symbols".to_owned(), FontData::from_static(symbols));
-            if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
-                family.insert(0, "cjk_system".to_owned());
-                family.insert(1, "cjk_embedded".to_owned());
-                family.insert(2, "ui_symbols".to_owned());
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let candidates: &[&str] = &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        ];
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                let mut fonts = FontDefinitions::default();
+                fonts
+                    .font_data
+                    .insert("cjk_system".to_owned(), FontData::from_owned(bytes));
+                fonts
+                    .font_data
+                    .insert("cjk_embedded".to_owned(), FontData::from_static(embedded));
+                fonts
+                    .font_data
+                    .insert("ui_symbols".to_owned(), FontData::from_static(symbols));
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+                    family.insert(0, "cjk_system".to_owned());
+                    family.insert(1, "cjk_embedded".to_owned());
+                    family.insert(2, "ui_symbols".to_owned());
+                }
+                if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
+                    family.push("cjk_system".to_owned());
+                    family.push("cjk_embedded".to_owned());
+                    family.push("ui_symbols".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                return;
             }
-            if let Some(family) = fonts.families.get_mut(&FontFamily::Monospace) {
-                family.push("cjk_system".to_owned());
-                family.push("cjk_embedded".to_owned());
-                family.push("ui_symbols".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            return;
         }
     }
 }

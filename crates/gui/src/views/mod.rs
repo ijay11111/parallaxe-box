@@ -96,6 +96,13 @@ pub enum UiAction {
     ToggleExplainDrawer,
     CloseExplainDrawer,
     ToggleAboutModal,
+    /// beta3 G5：Ctrl/Cmd+K 统一快速跳转对话框开关。
+    ToggleFinder,
+    CloseFinder,
+    /// beta3 G5：从总览环图/英雄栏直接跳转到带筛选桶的服务矩阵。
+    JumpToServiceBucket(crate::state::ServiceFilterBucket),
+    /// beta3 G5：从总览环图直接跳转到指定 9 态筛选的服务矩阵。
+    JumpToServiceState(parallaxe_core::contracts::State),
     ExportPreview(ExportFormat),
     ExportToFile(ExportFormat, PathBuf),
     ClearFilters,

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use eframe::egui;
-use egui::{Color32, FontData, FontDefinitions, FontFamily, Margin, RichText, Rounding, Stroke};
+use egui::{FontData, FontDefinitions, FontFamily, Margin, RichText, Rounding, Stroke};
 use parallaxe_core::contracts::{GuardPlan, Report};
 use parallaxe_core::forensics;
 use parallaxe_core::guard::{self, GuardRequest};
@@ -28,6 +28,7 @@ use wasm_bindgen::JsCast;
 use crate::plugin_ui::{
     render_plugin_page, PluginUiPalette, EMBEDDED_THIRD_PARTY_PLUGINS_MD, THIRD_PARTY_PLUGINS_URL,
 };
+use crate::theme::{apply_theme, render_state_badge, Palette, ThemeMode};
 
 const WEB_SETTINGS_KEY: &str = "parallaxe.settings/v1";
 const WEB_PLUGIN_RAW_KEY: &str = "parallaxe.web_plugins/v1";
@@ -39,6 +40,12 @@ const SAMPLE_HEAVY_MANIFEST: &str =
 #[wasm_bindgen(inline_js = r#"
 export function parallaxe_now_unix_secs() {
   return Math.floor(Date.now() / 1000);
+}
+export function parallaxe_prefers_dark_color_scheme() {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return true;
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 export async function parallaxe_save_text_file(suggestedName, content) {
   if (typeof window === 'undefined' || typeof window.showSaveFilePicker !== 'function') {
@@ -61,6 +68,8 @@ export async function parallaxe_save_text_file(suggestedName, content) {
 extern "C" {
     #[wasm_bindgen(js_name = parallaxe_now_unix_secs)]
     fn parallaxe_now_unix_secs() -> f64;
+    #[wasm_bindgen(js_name = parallaxe_prefers_dark_color_scheme)]
+    fn parallaxe_prefers_dark_color_scheme() -> bool;
     #[wasm_bindgen(js_name = parallaxe_save_text_file)]
     async fn parallaxe_save_text_file(suggested_name: &str, content: &str) -> JsValue;
 }
@@ -192,7 +201,8 @@ struct WebApp {
     imported_report_external: bool,
     status: String,
     locale: Locale,
-    dark: bool,
+    theme_mode: ThemeMode,
+    applied_theme: Option<ThemeMode>,
     preview: Option<(WebExportKind, String)>,
     rule_format: RuleFormat,
     rule_mode: ExportMode,
@@ -221,7 +231,7 @@ impl WebApp {
             .unwrap_or_else(|| "google.drive".to_string());
         let settings = load_web_settings();
         let locale = Locale::parse(&settings.language).unwrap_or(Locale::ZhCn);
-        let dark = settings.theme != "light";
+        let theme_mode = ThemeMode::from_setting(&settings.theme);
         let rule_format = match settings.rule_format.as_str() {
             "singbox" => RuleFormat::SingBox,
             "domainlist" => RuleFormat::DomainList,
@@ -237,7 +247,8 @@ impl WebApp {
             imported_report_external: false,
             status: "就绪：Web 端只生成规则与离线报告、不执行阻断、不发网络请求".to_string(),
             locale,
-            dark,
+            theme_mode,
+            applied_theme: None,
             preview: None,
             rule_format,
             rule_mode: ExportMode::Provider,
@@ -262,11 +273,7 @@ impl WebApp {
 
     fn persist_web_settings(&mut self) {
         self.settings.language = self.locale.as_str().to_string();
-        self.settings.theme = if self.dark {
-            "dark".to_string()
-        } else {
-            "light".to_string()
-        };
+        self.settings.theme = self.theme_mode.as_setting().to_string();
         self.settings.rule_format = self.rule_format.as_str().to_string();
         save_web_settings(&self.settings);
         save_web_plugin_manifests(&self.plugin_manifests_raw);
@@ -528,32 +535,39 @@ impl eframe::App for WebApp {
         if let Some(message) = self.pending_rule.borrow_mut().take() {
             self.rule_status = Some(message);
         }
-        ctx.set_visuals(if self.dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        });
-        let (canvas, card, border, accent, muted, warn_fg, warn_bg) = if self.dark {
-            (
-                Color32::from_rgb(10, 16, 28),
-                Color32::from_rgb(17, 27, 46),
-                Color32::from_rgb(35, 55, 88),
-                Color32::from_rgb(34, 211, 238),
-                Color32::from_rgb(156, 177, 204),
-                Color32::from_rgb(251, 191, 36),
-                Color32::from_rgb(46, 36, 16),
-            )
-        } else {
-            (
-                Color32::from_rgb(244, 247, 251),
-                Color32::from_rgb(255, 255, 255),
-                Color32::from_rgb(214, 224, 238),
-                Color32::from_rgb(0, 115, 140),
-                Color32::from_rgb(71, 85, 105),
-                Color32::from_rgb(161, 98, 7),
-                Color32::from_rgb(254, 249, 195),
-            )
-        };
+        let effective_theme = self
+            .theme_mode
+            .resolve(parallaxe_prefers_dark_color_scheme());
+        if self.applied_theme != Some(effective_theme) {
+            apply_theme(ctx, effective_theme);
+            self.applied_theme = Some(effective_theme);
+        }
+        let palette = Palette::for_theme(effective_theme);
+        let (canvas, card, border, accent, muted, warn_fg, warn_bg) = (
+            palette.canvas,
+            palette.card,
+            palette.border,
+            palette.accent,
+            palette.text_secondary,
+            palette.warning_fg,
+            palette.warning_bg,
+        );
+
+        // 支持放入单个 JSON 报告文件（<= 16 MiB），失败保留当前报告不覆盖。
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(file) = dropped.first() {
+            if let Some(bytes) = &file.bytes {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    self.json_import_input = text.to_string();
+                    self.import_desktop_report_json();
+                } else {
+                    self.json_import_error = Some(match self.locale {
+                        Locale::ZhCn => "报告文件不是有效的 UTF-8 文本".to_string(),
+                        Locale::EnUs => "Report file is not valid UTF-8 text".to_string(),
+                    });
+                }
+            }
+        }
 
         let screen_w = ctx.screen_rect().width();
         let narrow = screen_w < 560.0;
@@ -592,10 +606,10 @@ impl eframe::App for WebApp {
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .button(if self.dark { "浅色" } else { "深色" })
+                                    .button(self.theme_mode.label_localized(self.locale))
                                     .clicked()
                                 {
-                                    self.dark = !self.dark;
+                                    self.theme_mode = self.theme_mode.toggle();
                                     self.persist_web_settings();
                                 }
                                 if ui
@@ -623,12 +637,21 @@ impl eframe::App for WebApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .button(if self.dark { "浅色" } else { "深色" })
-                                            .clicked()
-                                        {
-                                            self.dark = !self.dark;
-                                            self.persist_web_settings();
+                                        for mode in [
+                                            ThemeMode::Light,
+                                            ThemeMode::Dark,
+                                            ThemeMode::System,
+                                        ] {
+                                            if ui
+                                                .selectable_label(
+                                                    self.theme_mode == mode,
+                                                    mode.label_localized(self.locale),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.theme_mode = mode;
+                                                self.persist_web_settings();
+                                            }
                                         }
                                         if ui
                                             .button(match self.locale {
@@ -647,6 +670,17 @@ impl eframe::App for WebApp {
                                 );
                             });
                         }
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                parallaxe_core::RELEASE_TAG,
+                                parallaxe_core::BUILD_COMMIT,
+                                translate(self.locale, "gui.overview.hero.decorative_note", &[])
+                            ))
+                            .size(12.0)
+                            .color(muted),
+                        );
                         ui.add_space(8.0);
                         ui.add(
                             egui::Label::new(
@@ -705,6 +739,22 @@ impl eframe::App for WebApp {
                             },
                             |ui| {
                                 ui.add(
+                                    egui::Label::new(
+                                        RichText::new(match self.locale {
+                                            Locale::ZhCn => {
+                                                "格式说明：正式导出报告使用 parallaxe.report/v1（可直接放入文件或粘贴 JSON）；HTML 原型导出的 parallaxe.prototype.report/v1 仅用于界面演示，正式校验只接受 parallaxe.report/v1。"
+                                            }
+                                            Locale::EnUs => {
+                                                "Schema note: formal desktop/CLI exports use parallaxe.report/v1 (drop a JSON file or paste below). Prototype demos use parallaxe.prototype.report/v1 and are not accepted by formal validation."
+                                            }
+                                        })
+                                        .size(12.0)
+                                        .color(muted),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
                                     egui::TextEdit::multiline(&mut self.json_import_input)
                                         .code_editor()
                                         .desired_rows(4)
@@ -758,6 +808,54 @@ impl eframe::App for WebApp {
                         });
                         ui.add_space(8.0);
                         ui.add(egui::Label::new(RichText::new(&self.status).color(accent)).wrap());
+                        // 概览结果摘要：展示 9 态徽章 + 观测地区 + 逐项来源（缺来源旧报告显示「原始轮次未记录」）
+                        if !self.report.results.is_empty() {
+                            ui.add_space(8.0);
+                            if self.report.is_merged_view() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(translate(
+                                            self.locale,
+                                            "report.merged.banner",
+                                            &[
+                                                &self.report.current_run_source_count().to_string(),
+                                                &self.report.inherited_source_count().to_string(),
+                                            ],
+                                        ))
+                                        .size(12.0)
+                                        .color(accent),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                            }
+                            for row in self.report.results.iter().take(12) {
+                                let src = reports::source_run_label(
+                                    &self.report,
+                                    &row.target,
+                                    self.locale,
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(&row.target)
+                                            .strong()
+                                            .color(palette.text_primary),
+                                    );
+                                    render_state_badge(
+                                        ui,
+                                        row.state,
+                                        effective_theme,
+                                        self.locale,
+                                        false,
+                                    );
+                                    if let Some(cc) = row.service_observed.observed_country.as_deref()
+                                    {
+                                        ui.label(RichText::new(cc).monospace().color(accent));
+                                    }
+                                    ui.label(RichText::new(src).size(12.0).color(muted));
+                                });
+                            }
+                        }
                         if let Some((_, content)) = &self.preview {
                             ui.add_space(8.0);
                             let mut text = content.clone();
@@ -1073,39 +1171,19 @@ impl eframe::App for WebApp {
 
                     // Card 3: Web 插件适配层与共享声明式页面协议（parallaxe.plugin/v1）
                     let plugin_palette = PluginUiPalette {
-                        card,
-                        card_alt: if self.dark {
-                            Color32::from_rgb(22, 34, 58)
-                        } else {
-                            Color32::from_rgb(246, 249, 253)
-                        },
-                        border,
-                        border_subtle: if self.dark {
-                            Color32::from_rgb(26, 41, 68)
-                        } else {
-                            Color32::from_rgb(229, 236, 245)
-                        },
-                        accent,
-                        accent_soft: if self.dark {
-                            Color32::from_rgb(16, 54, 74)
-                        } else {
-                            Color32::from_rgb(224, 244, 250)
-                        },
-                        text_primary: if self.dark {
-                            Color32::from_rgb(241, 245, 249)
-                        } else {
-                            Color32::from_rgb(15, 23, 42)
-                        },
-                        text_secondary: muted,
-                        text_muted: muted,
-                        info_bg: if self.dark {
-                            Color32::from_rgb(14, 42, 68)
-                        } else {
-                            Color32::from_rgb(226, 243, 254)
-                        },
-                        info_fg: accent,
-                        warning_bg: warn_bg,
-                        warning_fg: warn_fg,
+                        card: palette.card,
+                        card_alt: palette.card_alt,
+                        border: palette.border,
+                        border_subtle: palette.border_subtle,
+                        accent: palette.accent,
+                        accent_soft: palette.accent_soft,
+                        text_primary: palette.text_primary,
+                        text_secondary: palette.text_secondary,
+                        text_muted: palette.text_muted,
+                        info_bg: palette.info_bg,
+                        info_fg: palette.info_fg,
+                        warning_bg: palette.warning_bg,
+                        warning_fg: palette.warning_fg,
                     };
                     card_frame().show(ui, |ui| {
                         ui.set_width(card_inner_w);

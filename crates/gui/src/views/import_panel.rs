@@ -457,6 +457,17 @@ pub fn render(
 
     // 1. 顶部已登记资产与一次性在线授权闸门卡（移动端空态压缩为单行提示带，把首屏让给三入口与输入框）
     render_gate_header_card(ui, registry, view, locale, p, tier, show_tech, actions);
+    if cfg!(target_os = "android") || is_narrow {
+        ui.add_space(SPACE_2);
+        ui.add(
+            egui::Label::new(
+                RichText::new(translate(locale, "gui.android.saf_hint", &[]))
+                    .size(FONT_META)
+                    .color(p.text_muted),
+            )
+            .wrap(),
+        );
+    }
     ui.add_space(if is_narrow { SPACE_2 } else { SPACE_3 });
 
     // 一次性在线检查模态确认弹窗

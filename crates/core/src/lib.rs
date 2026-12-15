@@ -57,3 +57,7 @@ pub use targets::{
 
 /// 当前 crate 版本，写入报告。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// 编译期捕获的短提交哈希（离线源码包缺 `.git` 时回退为 `unknown`）。
+pub const BUILD_COMMIT: &str = env!("PARALLAXE_BUILD_COMMIT");
+/// 发布版本标签（统一驱动关于页与下载页口径）。
+pub const RELEASE_TAG: &str = env!("PARALLAXE_RELEASE_TAG");

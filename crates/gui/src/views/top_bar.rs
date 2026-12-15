@@ -29,7 +29,7 @@ pub fn title(
     actions: &mut Vec<UiAction>,
 ) {
     let screen_w = ctx.screen_rect().width();
-    let compact_mobile = screen_w < 640.0;
+    let compact_mobile = screen_w < 760.0;
     let show_win_controls = !cfg!(target_os = "android") && !compact_mobile;
     let bar_h = 52.0 + top_safe_inset;
     let panel = egui::TopBottomPanel::top("window_title")
@@ -45,6 +45,7 @@ pub fn title(
                 ui.spacing_mut().item_spacing.x = if compact_mobile { SPACE_1 } else { SPACE_2 };
                 let density_normal_lbl = DensityMode::Normal.label_localized(locale);
                 let density_minimal_lbl = DensityMode::Minimal.label_localized(locale);
+                let theme_sys_lbl = ThemeMode::System.label_localized(locale);
                 let theme_dark_lbl = ThemeMode::Dark.label_localized(locale);
                 let theme_light_lbl = ThemeMode::Light.label_localized(locale);
                 let locale_zh_lbl = translate(locale, "gui.top.locale.zh", &[]);
@@ -67,31 +68,37 @@ pub fn title(
                     }
                 };
                 if compact_mobile {
-                    // 移动窄屏（<640px）：左侧品牌 + 右侧紧凑单键切换（密度 / 主题 / 语言），保证 380px 不溢出不裁切
+                    // 移动窄屏（<640px）：左侧品牌 + 右侧紧凑单键切换（跳转 / 密度 / 主题 / 语言），保证 360px 不溢出不裁切
                     let d_lbl = density.label_localized(locale);
-                    let d_w = seg_w(&d_lbl, true).min(86.0);
-                    let controls_w = d_w + 34.0 + 40.0 + SPACE_1 * 4.0 + 4.0;
-                    let drag_w = (ui.available_width() - controls_w).max(96.0);
+                    let d_w = seg_w(&d_lbl, true).min(82.0);
+                    let controls_w = 32.0 + d_w + 34.0 + 38.0 + SPACE_1 * 5.0 + 4.0;
+                    let drag_w = (ui.available_width() - controls_w).max(88.0);
                     let (rect, _) = ui.allocate_exact_size(vec2(drag_w, 52.0), Sense::hover());
                     let painter = ui.painter().with_clip_rect(rect);
                     paint_icon(
                         &painter,
                         Rect::from_center_size(
-                            pos2(rect.left() + 18.0, rect.center().y),
+                            pos2(rect.left() + 16.0, rect.center().y),
                             vec2(20.0, 20.0),
                         ),
                         IconKind::Brand,
                         p.accent,
                     );
                     painter.text(
-                        pos2(rect.left() + 36.0, rect.center().y),
+                        pos2(rect.left() + 34.0, rect.center().y),
                         Align2::LEFT_CENTER,
                         "Parallaxe",
                         FontId::proportional(FONT_TITLE),
                         p.text_primary,
                     );
 
-                    // 触控友好（36px 高紧凑胶囊）快速切换：密度、主题、语言
+                    // 触控友好快速切换：搜索跳转、密度、主题（跟随系统/浅色/深色）、语言
+                    if top_segment(ui, p, Some(IconKind::Search), "", false, 32.0)
+                        .on_hover_text(translate(locale, "gui.top.finder", &[]))
+                        .clicked()
+                    {
+                        actions.push(UiAction::ToggleFinder);
+                    }
                     if top_segment(
                         ui,
                         p,
@@ -109,6 +116,7 @@ pub fn title(
                         actions.push(UiAction::ToggleDensity);
                     }
                     let t_ic = match theme {
+                        ThemeMode::System => IconKind::SystemTheme,
                         ThemeMode::Dark => IconKind::Moon,
                         ThemeMode::Light => IconKind::Sun,
                     };
@@ -126,7 +134,7 @@ pub fn title(
                         Locale::ZhCn => &locale_zh_lbl,
                         Locale::EnUs => &locale_en_lbl,
                     };
-                    if top_segment(ui, p, None, cur_loc_lbl, true, 40.0).clicked() {
+                    if top_segment(ui, p, None, cur_loc_lbl, true, 38.0).clicked() {
                         actions.push(UiAction::SetLocale(next_loc));
                     }
                     return;
@@ -134,18 +142,31 @@ pub fn title(
 
                 let w_dn = seg_w(&density_normal_lbl, true);
                 let w_dm = seg_w(&density_minimal_lbl, true);
+                let w_ts = seg_w(&theme_sys_lbl, true);
                 let w_td = seg_w(&theme_dark_lbl, true);
                 let w_tl = seg_w(&theme_light_lbl, true);
                 let w_lz = seg_w(&locale_zh_lbl, false);
                 let w_le = seg_w(&locale_en_lbl, false);
+                let show_finder_btn = screen_w >= 960.0;
+                let finder_lbl = if screen_w >= 1160.0 {
+                    format!("{}  Ctrl+K", translate(locale, "gui.top.finder", &[]))
+                } else {
+                    translate(locale, "gui.top.finder", &[])
+                };
+                let w_finder = if show_finder_btn {
+                    seg_w(&finder_lbl, true) + 8.0
+                } else {
+                    0.0
+                };
 
-                // 右侧三组常驻分段胶囊（完整/极简、深色/浅色、中文/EN）+ 三个窗口控制按钮
+                // 右侧三组常驻分段胶囊（完整/极简、跟随系统/深色/浅色、中文/EN）+ Ctrl+K + 窗口按钮
                 let win_ctrl_w = if show_win_controls { 132.0 } else { 12.0 };
-                let right_controls_w = (w_dn + w_dm + 20.0)
-                    + (w_td + w_tl + 20.0)
+                let right_controls_w = w_finder
+                    + (w_dn + w_dm + 20.0)
+                    + (w_ts + w_td + w_tl + 24.0)
                     + (w_lz + w_le + 20.0)
                     + win_ctrl_w
-                    + SPACE_2 * 4.0;
+                    + SPACE_2 * 5.0;
                 let drag_w = (ui.available_width() - right_controls_w).max(96.0);
                 let (rect, hit) =
                     ui.allocate_exact_size(vec2(drag_w, 52.0), Sense::click_and_drag());
@@ -180,6 +201,30 @@ pub fn title(
                     toggle_max(ctx);
                 } else if hit.drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+
+                // 桌面顶栏 Ctrl+K 快速跳转按钮
+                if show_finder_btn {
+                    egui::Frame::none()
+                        .fill(p.canvas)
+                        .stroke(Stroke::new(1.0_f32, p.border_subtle))
+                        .rounding(Rounding::same(RADIUS_MD))
+                        .inner_margin(Margin::same(SPACE_1))
+                        .show(ui, |ui| {
+                            if top_segment(
+                                ui,
+                                p,
+                                Some(IconKind::Search),
+                                &finder_lbl,
+                                false,
+                                w_finder - 8.0,
+                            )
+                            .on_hover_text(translate(locale, "gui.finder.placeholder", &[]))
+                            .clicked()
+                            {
+                                actions.push(UiAction::ToggleFinder);
+                            }
+                        });
                 }
 
                 // 顶栏常驻分组 1：密度分段胶囊（完整 / 极简）
@@ -220,7 +265,7 @@ pub fn title(
                         });
                     });
 
-                // 顶栏常驻分组 2：主题分段胶囊（深色 / 浅色）
+                // 顶栏常驻分组 2：主题分段胶囊（跟随系统 / 深色 / 浅色）
                 egui::Frame::none()
                     .fill(p.canvas)
                     .stroke(Stroke::new(1.0_f32, p.border_subtle))
@@ -229,6 +274,19 @@ pub fn title(
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = SPACE_1;
+                            if top_segment(
+                                ui,
+                                p,
+                                Some(IconKind::SystemTheme),
+                                &theme_sys_lbl,
+                                theme == ThemeMode::System,
+                                w_ts,
+                            )
+                            .on_hover_text(translate(locale, "gui.top.theme.tip_system", &[]))
+                            .clicked()
+                            {
+                                actions.push(UiAction::SetTheme(ThemeMode::System));
+                            }
                             if top_segment(
                                 ui,
                                 p,
@@ -687,4 +745,97 @@ pub fn sidebar_group_label(ui: &mut Ui, p: Palette, title: &str) {
         );
     });
     ui.add_space(SPACE_1);
+}
+
+/// beta3 G5 常驻运行上下文条（对应原型 `context-bar`）：
+/// 运行中显示轮次号、进度、查看进度与取消入口；无运行时自动隐藏；窄屏隐藏次要文案防溢出。
+#[allow(clippy::too_many_arguments)]
+pub fn run_context_bar(
+    ctx: &Context,
+    p: Palette,
+    run_ordinal: usize,
+    done_count: usize,
+    total_count: usize,
+    cancel_requested: bool,
+    locale: Locale,
+    actions: &mut Vec<UiAction>,
+) {
+    let narrow = ctx.screen_rect().width() < 640.0;
+    let panel = egui::TopBottomPanel::top("run_context_bar")
+        .exact_height(36.0)
+        .frame(
+            egui::Frame::none()
+                .fill(p.info_bg)
+                .inner_margin(Margin::symmetric(if narrow { SPACE_2 } else { 14.0 }, 4.0)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = SPACE_2;
+                let (dot_rect, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(dot_rect.center(), 4.0, p.accent);
+
+                let ord_s = run_ordinal.to_string();
+                let done_s = done_count.to_string();
+                let total_s = total_count.max(done_count).to_string();
+                ui.label(
+                    RichText::new(translate(locale, "gui.context_bar.running", &[&ord_s]))
+                        .size(FONT_META)
+                        .strong()
+                        .color(p.text_primary),
+                );
+                ui.label(
+                    RichText::new(if narrow {
+                        format!("{done_s}/{total_s}")
+                    } else {
+                        translate(locale, "gui.context_bar.progress", &[&done_s, &total_s])
+                    })
+                    .monospace()
+                    .size(FONT_META)
+                    .color(p.info_fg),
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = SPACE_2;
+                    let cancel_lbl = translate(locale, "gui.context_bar.cancel", &[]);
+                    if ui
+                        .add_enabled(
+                            !cancel_requested,
+                            egui::Button::new(
+                                RichText::new(&cancel_lbl)
+                                    .size(FONT_META)
+                                    .strong()
+                                    .color(p.danger_fg),
+                            )
+                            .fill(p.danger_bg)
+                            .stroke(Stroke::new(1.0_f32, p.danger_fg))
+                            .rounding(Rounding::same(RADIUS_SM)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::CancelActiveRun);
+                    }
+                    if !narrow
+                        && ui
+                            .link(
+                                RichText::new(translate(
+                                    locale,
+                                    "gui.context_bar.view_progress",
+                                    &[],
+                                ))
+                                .size(FONT_META)
+                                .color(p.accent),
+                            )
+                            .clicked()
+                    {
+                        actions.push(UiAction::SwitchTab(crate::layout::ActiveTab::Services));
+                    }
+                });
+            });
+        });
+    let r = panel.response.rect;
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("run_context_bar_border"),
+    ))
+    .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, p.border));
 }

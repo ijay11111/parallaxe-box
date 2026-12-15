@@ -20,6 +20,8 @@ pub enum IconKind {
     Stop,
     Sun,
     Moon,
+    SystemTheme,
+    Search,
     ChevronRight,
     ChevronLeft,
     Lock,
@@ -318,6 +320,29 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
             painter.rect_stroke(body, Rounding::same(2.0), stroke);
             painter.circle_stroke(pos2(c.x - r * 0.15, c.y - r * 0.68), r * 0.24, stroke);
             painter.circle_stroke(pos2(c.x + r * 0.68, c.y + r * 0.15), r * 0.24, stroke);
+        }
+        IconKind::SystemTheme => {
+            // 半明半暗对比圆（跟随系统主题）
+            painter.circle_stroke(c, r * 0.82, stroke);
+            let mut half = Vec::with_capacity(14);
+            let rr = r * 0.78;
+            for i in 0..=12 {
+                let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 12.0) * std::f32::consts::PI;
+                half.push(pos2(c.x + rr * a.cos(), c.y + rr * a.sin()));
+            }
+            painter.add(egui::Shape::convex_polygon(half, color, Stroke::NONE));
+        }
+        IconKind::Search => {
+            // 放大镜（Ctrl+K 快速跳转）
+            let lens = pos2(c.x - r * 0.18, c.y - r * 0.18);
+            painter.circle_stroke(lens, r * 0.56, stroke);
+            painter.line_segment(
+                [
+                    pos2(lens.x + r * 0.40, lens.y + r * 0.40),
+                    pos2(c.x + r * 0.85, c.y + r * 0.85),
+                ],
+                stroke,
+            );
         }
     }
 }

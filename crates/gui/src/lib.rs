@@ -31,7 +31,6 @@ pub mod schedule_ui;
 pub mod settings_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod state;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod theme;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod views;

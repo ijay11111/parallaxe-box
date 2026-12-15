@@ -23,7 +23,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             language: "zh-CN".into(),
-            theme: "dark".into(),
+            theme: "system".into(),
             density: "normal".into(),
             profile: "simple".into(),
             rule_format: "clash".into(),
@@ -42,7 +42,7 @@ impl Settings {
     pub fn validate(&self) -> Result<(), String> {
         let limits = crate::targets::HARD_LIMITS;
         if !["zh-CN", "en-US"].contains(&self.language.as_str())
-            || !["dark", "light"].contains(&self.theme.as_str())
+            || !["system", "dark", "light"].contains(&self.theme.as_str())
             || !["normal", "compact"].contains(&self.density.as_str())
             || !["clash", "singbox", "domainlist"].contains(&self.rule_format.as_str())
             || self.profile.is_empty()

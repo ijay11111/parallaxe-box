@@ -171,8 +171,15 @@ pub struct ParallaxeGuiApp {
     state: AppState,
     theme: ThemeMode,
     applied_theme: Option<ThemeMode>,
+    /// 测试与无头验收可选的系统深浅色覆盖（None 时读取 `ctx.system_theme()`）。
+    system_theme_override: Option<bool>,
     density: DensityMode,
     active_tab: ActiveTab,
+    /// beta3 G5：Ctrl/Cmd+K 统一快速跳转对话框状态。
+    finder_open: bool,
+    finder_query: String,
+    /// beta3 G5：总览页「服务观测」卡片子页签状态。
+    overview_service_tab: overview_normal::OverviewServiceTab,
     draft: Option<PlanDraft>,
     show_ip: bool,
     address_rows: String,
@@ -273,11 +280,7 @@ impl ParallaxeGuiApp {
                 wake_ctx.request_repaint();
             }),
         );
-        let theme = if settings.theme == "light" {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        };
+        let theme = ThemeMode::from_setting(&settings.theme);
         let density = if settings.density == "compact" {
             DensityMode::Minimal
         } else {
@@ -327,8 +330,12 @@ impl ParallaxeGuiApp {
             state,
             theme,
             applied_theme: None,
+            system_theme_override: None,
             density,
             active_tab: ActiveTab::Overview,
+            finder_open: false,
+            finder_query: String::new(),
+            overview_service_tab: overview_normal::OverviewServiceTab::default(),
             draft: None,
             show_ip: false,
             address_rows: String::new(),
@@ -394,6 +401,12 @@ impl ParallaxeGuiApp {
     pub fn set_view_modes(&mut self, density: DensityMode, theme: ThemeMode) {
         self.density = density;
         self.theme = theme;
+    }
+
+    /// 切换主题并按设置文件路径持久化（与用户点击主题分段按钮行为一致）。
+    pub fn set_theme_and_persist(&mut self, theme: ThemeMode) {
+        self.theme = theme;
+        self.persist_current_settings();
     }
 
     /// 供无头渲染测试切换界面语言（与主题/密度正交，仅改文字不改布局与判定）。
@@ -1055,6 +1068,29 @@ impl ParallaxeGuiApp {
     }
 
     /// 供无头测试与截图演练开关「关于与隐私声明」弹窗。
+    /// 测试/验收：模拟操作系统深浅色切换（None 恢复读取 `ctx.system_theme()`）。
+    pub fn set_system_theme_for_test(&mut self, system_dark: Option<bool>) {
+        self.system_theme_override = system_dark;
+    }
+
+    /// 返回用户选择的主题模式（System / Dark / Light）。
+    pub fn theme_mode(&self) -> ThemeMode {
+        self.theme
+    }
+
+    /// 返回当前生效的实际视觉主题（Dark 或 Light）。
+    pub fn resolved_theme(&self, ctx: &egui::Context) -> ThemeMode {
+        match self.system_theme_override {
+            Some(dark) => self.theme.resolve(dark),
+            None => self.theme.resolve_with_ctx(ctx),
+        }
+    }
+
+    /// 测试/验收：打开或关闭 Ctrl+K 快速跳转对话框。
+    pub fn set_finder_open_for_test(&mut self, open: bool) {
+        self.finder_open = open;
+    }
+
     pub fn set_about_modal_open(&mut self, open: bool) {
         self.about_modal_open = open;
     }
@@ -1094,10 +1130,7 @@ impl ParallaxeGuiApp {
 
     fn sync_settings_from_ui(&mut self) {
         self.settings.language = self.state.current_locale().as_str().to_string();
-        self.settings.theme = match self.theme {
-            ThemeMode::Dark => "dark".to_string(),
-            ThemeMode::Light => "light".to_string(),
-        };
+        self.settings.theme = self.theme.as_setting().to_string();
         self.settings.density = match self.density {
             DensityMode::Normal => "normal".to_string(),
             DensityMode::Minimal => "compact".to_string(),
@@ -2048,6 +2081,26 @@ impl ParallaxeGuiApp {
                 UiAction::ToggleAboutModal => {
                     self.about_modal_open = !self.about_modal_open;
                 }
+                UiAction::ToggleFinder => {
+                    self.finder_open = !self.finder_open;
+                    if !self.finder_open {
+                        self.finder_query.clear();
+                    }
+                }
+                UiAction::CloseFinder => {
+                    self.finder_open = false;
+                    self.finder_query.clear();
+                }
+                UiAction::JumpToServiceBucket(bucket) => {
+                    self.state.clear_filters();
+                    self.state.filter_bucket = bucket;
+                    self.navigate(ActiveTab::Services);
+                }
+                UiAction::JumpToServiceState(st) => {
+                    self.state.clear_filters();
+                    self.state.filter_state = Some(st);
+                    self.navigate(ActiveTab::Services);
+                }
                 UiAction::ExportPreview(fmt) => {
                     self.export_format = fmt;
                     timeline_view::sync_export_path_extension(&mut self.export_path_input, fmt);
@@ -2174,9 +2227,10 @@ impl ParallaxeGuiApp {
         self.drain_worker();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.poll_ai_bridge();
-        if self.applied_theme != Some(self.theme) {
-            apply_theme(ctx, self.theme);
-            self.applied_theme = Some(self.theme);
+        let effective_theme = self.resolved_theme(ctx);
+        if self.applied_theme != Some(effective_theme) {
+            apply_theme(ctx, effective_theme);
+            self.applied_theme = Some(effective_theme);
         }
 
         let spec = LayoutSpec::compute_for_platform(
@@ -2184,9 +2238,25 @@ impl ParallaxeGuiApp {
             ctx.screen_rect().width(),
             cfg!(target_os = "android"),
         );
-        let p = Palette::for_theme(self.theme);
+        let p = Palette::for_theme(effective_theme);
         let locale = self.state.current_locale();
         let mut actions = vec![];
+
+        // beta3 G5：Ctrl+K / Cmd+K 统一快速跳转快捷键
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::K,
+            )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::CTRL,
+                egui::Key::K,
+            ))
+        }) {
+            self.finder_open = !self.finder_open;
+            if !self.finder_open {
+                self.finder_query.clear();
+            }
+        }
 
         // 统一返回键 / Escape 处理（不抢占已打开的下拉弹出层与 F3 确认弹窗）
         if !ctx.memory(|m| m.any_popup_open())
@@ -2207,6 +2277,9 @@ impl ParallaxeGuiApp {
 
             if closed_notices {
                 // handled
+            } else if self.finder_open {
+                self.finder_open = false;
+                self.finder_query.clear();
             } else if self.distribution_mode_confirm_open {
                 self.distribution_mode_confirm_open = false;
             } else if self.default_bundle.modal_open {
@@ -2244,6 +2317,26 @@ impl ParallaxeGuiApp {
             spec.safe_area.top,
             &mut actions,
         );
+        // beta3 G5：运行中常驻上下文条（无运行时隐藏；窄屏自动精简次要文案）
+        if let Some(active_run) = self.state.active_run().filter(|r| r.running) {
+            let run_ord = self.state.run_ordinal(&active_run.run_id).unwrap_or(1);
+            let done_n = active_run.result_order.len();
+            let total_n = if !active_run.admitted_ids.is_empty() {
+                active_run.admitted_ids.len()
+            } else {
+                active_run.selected_ids.len()
+            };
+            top_bar::run_context_bar(
+                ctx,
+                p,
+                run_ord,
+                done_n,
+                total_n,
+                active_run.cancel_requested,
+                locale,
+                &mut actions,
+            );
+        }
         if spec.show_bottom_nav {
             let nav_panel = egui::TopBottomPanel::bottom("mobile_nav")
                 .frame(
@@ -2618,7 +2711,7 @@ impl ParallaxeGuiApp {
                         &self.state,
                         self.static_explain.as_ref(),
                         &visible_order,
-                        self.theme,
+                        effective_theme,
                         false,
                         self.show_technical_details,
                         self.show_ip,
@@ -2656,7 +2749,7 @@ impl ParallaxeGuiApp {
                         &self.state,
                         self.static_explain.as_ref(),
                         &visible_order,
-                        self.theme,
+                        effective_theme,
                         true,
                         self.show_technical_details,
                         self.show_ip,
@@ -2669,7 +2762,7 @@ impl ParallaxeGuiApp {
                         ui,
                         &self.registry,
                         &self.state,
-                        self.theme,
+                        effective_theme,
                         &mut self.checked_targets,
                         &mut self.tree_filter,
                         self.show_technical_details,
@@ -2781,12 +2874,12 @@ impl ParallaxeGuiApp {
                                     |ui| {
                                         ui.set_width(max_content_w);
                                         ui.set_max_width(max_content_w);
-                                        self.workspace(ui, spec, &mut actions);
+                                        self.workspace(ui, spec, effective_theme, &mut actions);
                                     },
                                 );
                             });
                         } else {
-                            self.workspace(ui, spec, &mut actions);
+                            self.workspace(ui, spec, effective_theme, &mut actions);
                         }
                         if spec.touch_friendly && ctx.wants_keyboard_input() {
                             // 移动端/窄屏软键盘避让留白，防止输入框被屏幕键盘遮挡
@@ -2802,7 +2895,7 @@ impl ParallaxeGuiApp {
             &self.registry,
             &self.state,
             &mut self.guard_view,
-            self.theme,
+            effective_theme,
             self.show_technical_details,
         );
         ai_debug_panel::render_f3_auth_modal(
@@ -2950,7 +3043,19 @@ impl ParallaxeGuiApp {
                                         p,
                                         &translate(locale, "gui.settings.about_version", &[]),
                                         80.0,
-                                        parallaxe_core::VERSION,
+                                        &format!(
+                                            "{} ({})",
+                                            parallaxe_core::VERSION,
+                                            parallaxe_core::RELEASE_TAG
+                                        ),
+                                        true,
+                                    );
+                                    kv_row(
+                                        ui,
+                                        p,
+                                        &translate(locale, "gui.settings.about_commit", &[]),
+                                        80.0,
+                                        parallaxe_core::BUILD_COMMIT,
                                         true,
                                     );
                                     kv_row(
@@ -2994,8 +3099,10 @@ impl ParallaxeGuiApp {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(format!(
-                                                    "version={}\nlicense=MIT OR Apache-2.0\naccount_mode={ACCOUNT_MODE}\nsession_mode={SESSION_MODE}",
-                                                    parallaxe_core::VERSION
+                                                    "version={}\nrelease={}\ncommit={}\nlicense=MIT OR Apache-2.0\naccount_mode={ACCOUNT_MODE}\nsession_mode={SESSION_MODE}",
+                                                    parallaxe_core::VERSION,
+                                                    parallaxe_core::RELEASE_TAG,
+                                                    parallaxe_core::BUILD_COMMIT
                                                 ))
                                                 .monospace()
                                                 .size(FONT_META),
@@ -3032,14 +3139,154 @@ impl ParallaxeGuiApp {
                 });
             self.about_modal_open = keep_about_open;
         }
+        // beta3 G5：Ctrl+K / Cmd+K 统一快速跳转弹窗
+        if self.finder_open {
+            render_modal_scrim(ctx, "finder_modal_scrim", p);
+            let screen = ctx.screen_rect();
+            let modal_w = (screen.width() - 32.0).clamp(280.0, 520.0);
+            let modal_h = (screen.height() - 96.0).clamp(220.0, 480.0);
+            let mut keep_finder_open = self.finder_open;
+            egui::Window::new(translate(locale, "gui.finder.title", &[]))
+                .id(egui::Id::new("finder_modal"))
+                .open(&mut keep_finder_open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(modal_w, modal_h))
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(p.card)
+                        .stroke(egui::Stroke::new(1.0_f32, p.border))
+                        .rounding(egui::Rounding::same(RADIUS_LG))
+                        .inner_margin(SPACE_4),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(ui.available_width());
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.finder_query)
+                            .desired_width(ui.available_width())
+                            .hint_text(translate(locale, "gui.finder.placeholder", &[])),
+                    );
+                    if !edit.has_focus() {
+                        edit.request_focus();
+                    }
+                    ui.add_space(SPACE_2);
+                    let query = self.finder_query.trim().to_ascii_lowercase();
+                    let all_pages = [
+                        ActiveTab::Overview,
+                        ActiveTab::Services,
+                        ActiveTab::Coverage,
+                        ActiveTab::Guard,
+                        ActiveTab::Timeline,
+                        ActiveTab::Import,
+                        ActiveTab::Settings,
+                    ];
+                    let matched_pages: Vec<ActiveTab> = all_pages
+                        .into_iter()
+                        .filter(|tab| {
+                            query.is_empty()
+                                || tab
+                                    .label_localized(locale)
+                                    .to_ascii_lowercase()
+                                    .contains(&query)
+                                || tab.label().to_ascii_lowercase().contains(&query)
+                        })
+                        .collect();
+                    let matched_targets: Vec<String> = self
+                        .registry
+                        .entries()
+                        .iter()
+                        .filter(|entry| {
+                            let id = entry.id();
+                            let name = service_matrix::service_name(id);
+                            query.is_empty()
+                                || id.to_ascii_lowercase().contains(&query)
+                                || name.to_ascii_lowercase().contains(&query)
+                        })
+                        .take(24)
+                        .map(|e| e.id().to_string())
+                        .collect();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("finder_results_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if matched_pages.is_empty() && matched_targets.is_empty() {
+                                ui.label(
+                                    RichText::new(translate(locale, "gui.finder.empty", &[]))
+                                        .size(FONT_META)
+                                        .color(p.text_muted),
+                                );
+                                return;
+                            }
+                            if !matched_pages.is_empty() {
+                                ui.label(
+                                    RichText::new(translate(
+                                        locale,
+                                        "gui.finder.section.pages",
+                                        &[],
+                                    ))
+                                    .size(FONT_META)
+                                    .strong()
+                                    .color(p.text_muted),
+                                );
+                                ui.add_space(SPACE_1);
+                                for tab in &matched_pages {
+                                    if ui
+                                        .selectable_label(
+                                            self.active_tab == *tab,
+                                            tab.label_localized(locale),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::SwitchTab(*tab));
+                                        actions.push(UiAction::CloseFinder);
+                                    }
+                                }
+                                ui.add_space(SPACE_2);
+                            }
+                            if !matched_targets.is_empty() {
+                                ui.label(
+                                    RichText::new(translate(
+                                        locale,
+                                        "gui.finder.section.targets",
+                                        &[],
+                                    ))
+                                    .size(FONT_META)
+                                    .strong()
+                                    .color(p.text_muted),
+                                );
+                                ui.add_space(SPACE_1);
+                                for tid in &matched_targets {
+                                    let lbl = service_matrix::service_name(tid);
+                                    if ui.selectable_label(false, lbl).clicked() {
+                                        actions.push(UiAction::SelectTarget(tid.clone()));
+                                        actions.push(UiAction::SwitchTab(ActiveTab::Services));
+                                        actions.push(UiAction::CloseFinder);
+                                    }
+                                }
+                            }
+                        });
+                });
+            self.finder_open = keep_finder_open;
+            if !self.finder_open {
+                self.finder_query.clear();
+            }
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         settings_plugins::render_notices_modals(ctx, &mut self.plugin_host, p, locale);
         top_bar::resize_edges(ctx);
         self.dispatch_actions(ctx, actions);
     }
 
-    fn workspace(&mut self, ui: &mut Ui, spec: LayoutSpec, actions: &mut Vec<UiAction>) {
-        let p = Palette::for_theme(self.theme);
+    fn workspace(
+        &mut self,
+        ui: &mut Ui,
+        spec: LayoutSpec,
+        effective_theme: ThemeMode,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let p = Palette::for_theme(effective_theme);
         let locale = self.state.current_locale();
         let run = self.state.active_run();
         let eyebrow_key = if run.is_some_and(|r| r.is_fixture) {
@@ -3460,7 +3707,7 @@ impl ParallaxeGuiApp {
                         self.pending,
                         self.state.active_run().is_some(),
                         self.density,
-                        self.theme,
+                        effective_theme,
                         locale,
                         spec.tier,
                         self.show_technical_details,
@@ -3479,32 +3726,43 @@ impl ParallaxeGuiApp {
                     overview_minimal::render(
                         ui,
                         run,
-                        self.theme,
+                        effective_theme,
                         locale,
                         spec.tier,
                         self.show_technical_details,
                         actions,
                     );
                 } else {
+                    if self.active_tab == ActiveTab::Overview {
+                        if let Some(r) = run {
+                            overview_normal::hero_banner(
+                                ui,
+                                p,
+                                r,
+                                effective_theme,
+                                locale,
+                                actions,
+                            );
+                            ui.add_space(SPACE_3);
+                        }
+                        overview_normal::metrics(ui, p, run, locale, spec.summary_columns);
+                        ui.add_space(SPACE_4);
+                    }
                     if let Some(r) = run {
                         service_matrix::finding(
                             ui,
                             r,
-                            self.theme,
+                            effective_theme,
                             locale,
                             self.show_technical_details,
                             actions,
                         );
                     }
-                    if self.active_tab == ActiveTab::Overview {
-                        overview_normal::metrics(ui, p, run, locale, spec.summary_columns);
-                        ui.add_space(SPACE_4);
-                    }
                     service_matrix::render(
                         ui,
                         &self.registry,
                         &mut self.state,
-                        self.theme,
+                        effective_theme,
                         spec.tier,
                         &mut self.table_density,
                         self.active_tab == ActiveTab::Services,
@@ -3514,6 +3772,29 @@ impl ParallaxeGuiApp {
                         actions,
                     );
                     if self.active_tab == ActiveTab::Overview {
+                        if let Some(r) = self.state.active_run() {
+                            ui.add_space(SPACE_4);
+                            overview_normal::verdict_donut_and_dual_stack(
+                                ui,
+                                p,
+                                r,
+                                &self.state,
+                                effective_theme,
+                                locale,
+                                actions,
+                            );
+                            ui.add_space(SPACE_4);
+                            overview_normal::service_observations_card(
+                                ui,
+                                p,
+                                r,
+                                &self.state,
+                                effective_theme,
+                                locale,
+                                &mut self.overview_service_tab,
+                                actions,
+                            );
+                        }
                         ui.add_space(SPACE_4);
                         overview_normal::context(ui, p, self.state.active_run(), locale, actions);
                     }
@@ -3578,7 +3859,7 @@ impl ParallaxeGuiApp {
             ActiveTab::Coverage => coverage_panel::render(
                 ui,
                 &self.state,
-                self.theme,
+                effective_theme,
                 spec.tier,
                 &mut self.only_selected_uncovered,
                 actions,
@@ -3600,7 +3881,7 @@ impl ParallaxeGuiApp {
                     &mut self.guard_view,
                     self.resolved_link_report.as_ref(),
                     self.show_ip,
-                    self.theme,
+                    effective_theme,
                     self.show_technical_details,
                     actions,
                 );
@@ -3608,7 +3889,7 @@ impl ParallaxeGuiApp {
             ActiveTab::Timeline => timeline_view::render(
                 ui,
                 &self.state,
-                self.theme,
+                effective_theme,
                 &mut self.export_format,
                 &mut self.export_path_input,
                 self.export_preview.as_ref().map(|(f, t)| (*f, t.as_str())),
@@ -3620,7 +3901,7 @@ impl ParallaxeGuiApp {
                 ui,
                 &mut self.registry,
                 &mut self.import_view,
-                self.theme,
+                effective_theme,
                 locale,
                 spec.tier,
                 self.show_technical_details,
@@ -3718,7 +3999,7 @@ impl ParallaxeGuiApp {
                             .size(FONT_BODY)
                             .color(p.text_secondary),
                     );
-                    for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                    for mode in [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light] {
                         if ui
                             .selectable_label(self.theme == mode, mode.label_localized(locale))
                             .clicked()
@@ -4618,13 +4899,24 @@ impl ParallaxeGuiApp {
                     ui.spacing_mut().item_spacing = egui::vec2(SPACE_3, SPACE_1);
                     ui.label(
                         RichText::new(format!(
-                            "{}: {}",
+                            "{}: {} ({})",
                             translate(locale, "gui.settings.about_version", &[]),
-                            parallaxe_core::VERSION
+                            parallaxe_core::VERSION,
+                            parallaxe_core::RELEASE_TAG
                         ))
                         .monospace()
                         .size(FONT_META)
                         .color(p.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: {}",
+                            translate(locale, "gui.settings.about_commit", &[]),
+                            parallaxe_core::BUILD_COMMIT
+                        ))
+                        .monospace()
+                        .size(FONT_META)
+                        .color(p.text_secondary),
                     );
                     ui.label(
                         RichText::new(format!(
