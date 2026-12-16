@@ -21,7 +21,8 @@ id = "simple"
 # 用户可用 --timeout / GUI「最大检测时长」显式设上限（0 = 不限时）。
 ids = ["google.home", "google.gemini", "google.youtube", "google.play", "google.gmail", "google.accounts", "google.news", "google.drive", "google.books", "google.one", "control.chatgpt", "control.claude", "control.netflix", "control.rail12306", "control.taobao", "control.bilibili"]
 run_timeout_ms = 0
-request_timeout_ms = 10000
+# 15s：慢代理环境实测单请求 11-12s，10s 会把可达目标误判为 LocalPathError。
+request_timeout_ms = 15000
 max_concurrency = 4
 per_host = 2
 
@@ -29,7 +30,7 @@ per_host = 2
 id = "google-all"
 namespace = "google"
 run_timeout_ms = 120000
-request_timeout_ms = 12000
+request_timeout_ms = 15000
 max_concurrency = 6
 per_host = 2
 
@@ -37,6 +38,6 @@ per_host = 2
 id = "full"
 namespace = "all"
 run_timeout_ms = 120000
-request_timeout_ms = 12000
+request_timeout_ms = 15000
 max_concurrency = 6
 per_host = 2

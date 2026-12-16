@@ -289,3 +289,20 @@ fn non_file_overlay_is_not_silently_skipped() {
     .is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// 慢代理环境回归：内嵌 profile 的单请求超时必须容纳 11-12s 的代理往返，
+/// 否则可达目标会被误判为 LOCAL_PATH_ERROR（链路异常）。
+#[test]
+fn embedded_profiles_timeout_covers_slow_proxy_roundtrip() {
+    let reg = registry();
+    for id in ["simple", "google-all", "full"] {
+        let profile = reg
+            .profile(id)
+            .unwrap_or_else(|| panic!("缺少内嵌 profile {id}"));
+        let timeout = profile.request_timeout_ms;
+        assert!(
+            (15_000..=30_000).contains(&timeout),
+            "profile {id} 单请求超时 {timeout}ms 不在 15s-30s 安全区间：慢代理会把可达目标误判为链路异常"
+        );
+    }
+}
