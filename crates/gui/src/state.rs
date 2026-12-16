@@ -506,12 +506,14 @@ pub enum ServiceFilterBucket {
     IdleOrSkipped,
 }
 
-/// 服务结果排序口径（运行中默认选集顺序，结束后可切异常优先）。
+/// 服务结果排序口径（N11：异常优先 / 选集顺序 / 名称顺序 / 新记录优先；纯 GUI 排序不碰判定）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServiceSortOrder {
     #[default]
     AttentionFirst,
     SelectionOrder,
+    NameOrder,
+    NewestFirst,
 }
 
 /// 服务结果视图形态（极简卡片 / 完整列表，共享同一筛选/排序/详情上下文）。

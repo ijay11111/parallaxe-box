@@ -1,5 +1,6 @@
 //! GUI 视图组件集（纯只读渲染层，三维度正交重构版）。
 
+pub mod agent_panel;
 pub mod ai_debug_panel;
 pub mod check_panel;
 pub mod coverage_panel;
@@ -7,7 +8,10 @@ pub mod default_bundle_panel;
 pub mod distribution_mode_panel;
 pub mod explain_drawer;
 pub mod guard_panel;
+pub mod guide_panel;
+pub mod impact_panel;
 pub mod import_panel;
+pub mod link_panel;
 pub mod overview_minimal;
 pub mod overview_normal;
 pub mod plan;
@@ -101,6 +105,11 @@ pub enum UiAction {
     /// beta3 G5：Ctrl/Cmd+K 统一快速跳转对话框开关。
     ToggleFinder,
     CloseFinder,
+    /// beta3 N12：侧栏折叠/展开切换（会话内保持）。
+    ToggleSidebarCollapse,
+    /// beta3 N13：打开只读目标目录详情弹窗。
+    OpenTargetCatalogDetail(String),
+    CloseTargetCatalogDetail,
     /// beta3 G5：从总览环图/英雄栏直接跳转到带筛选桶的服务矩阵。
     JumpToServiceBucket(crate::state::ServiceFilterBucket),
     /// beta3 G5：从总览环图直接跳转到指定 9 态筛选的服务矩阵。

@@ -9,11 +9,13 @@ use parallaxe_core::i18n::{translate, Locale};
 use parallaxe_core::targets::Registry;
 
 use crate::brand_icons::paint_service_brand_icon;
+use crate::icons::{icon, IconKind};
 use crate::layout::ViewportTier;
 use crate::state::AppState;
 use crate::theme::{
-    card_frame, render_pill, render_state_badge, spaced_columns, subtle_well_frame, Palette,
-    ThemeMode, FONT_BODY, FONT_META, FONT_TITLE, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3,
+    card_frame, render_animated_bar, render_pill, render_state_badge, spaced_columns,
+    subtle_well_frame, Palette, ThemeMode, FONT_BODY, FONT_DISPLAY, FONT_META, FONT_TITLE,
+    RADIUS_MD, SPACE_1, SPACE_2, SPACE_3,
 };
 use crate::views::{service_matrix::service_name, top_bar, UiAction};
 
@@ -116,9 +118,131 @@ pub fn render(
     let selected_uncovered_count = cov.uncovered.iter().filter(|u| u.selected).count();
     let unselected_catalog_count = cov.uncovered.len().saturating_sub(selected_uncovered_count);
     let inherited_count = run.inherited_count();
-    let fresh_count = run.result_order.len().saturating_sub(inherited_count);
+    let fresh_count = run.current_run_results().len();
+    // N10 口径（严格复用 G3 本轮与历史分离口径，绝不编造）：
+    let pending_count = if run.running {
+        run.selected_ids
+            .iter()
+            .filter(|id| {
+                run.fresh_result_for(id).is_none() && !run.skipped.iter().any(|s| s.target == **id)
+            })
+            .count()
+    } else {
+        0
+    };
+    let skipped_this_run_count = if run.running {
+        run.skipped.len()
+    } else {
+        selected_uncovered_count.max(run.skipped.len())
+    };
+    let coverage_ratio = if cov.selected_count > 0 {
+        (cov.covered.len() as f32 / cov.selected_count as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
 
-    // 1) 顶部覆盖统计与口径说明卡
+    // 1) N10：4 张大数字 KPI 卡（已覆盖/选中、本轮跳过、尚待完成、目录其余未选）— 复用 card_frame，零硬编码色，点击直切下方筛选页签
+    let kpis = [
+        (
+            CoverageFilterTab::Covered,
+            translate(locale, "gui.coverage.kpi.covered_selected", &[]),
+            format!("{} / {}", cov.covered.len(), cov.selected_count),
+            IconKind::Coverage,
+            p.accent,
+            Some(coverage_ratio),
+        ),
+        (
+            CoverageFilterTab::Uncovered,
+            translate(locale, "gui.coverage.kpi.skipped", &[]),
+            skipped_this_run_count.to_string(),
+            IconKind::Alert,
+            if skipped_this_run_count > 0 {
+                p.warning_fg
+            } else {
+                p.text_primary
+            },
+            None,
+        ),
+        (
+            CoverageFilterTab::AllSelected,
+            translate(locale, "gui.coverage.kpi.pending", &[]),
+            pending_count.to_string(),
+            IconKind::Timeline,
+            if pending_count > 0 {
+                p.info_fg
+            } else {
+                p.text_primary
+            },
+            None,
+        ),
+        (
+            CoverageFilterTab::Unselected,
+            translate(locale, "gui.coverage.kpi.unselected", &[]),
+            unselected_catalog_count.to_string(),
+            IconKind::Catalog,
+            p.text_secondary,
+            None,
+        ),
+    ];
+    let kpi_cols = if ui.available_width() < 680.0 { 2 } else { 4 };
+    for (r_idx, chunk) in kpis.chunks(kpi_cols).enumerate() {
+        if r_idx > 0 {
+            ui.add_space(SPACE_3);
+        }
+        spaced_columns(ui, chunk.len(), SPACE_3, |col_ui, idx| {
+            let (target_tab, title, value, ic, col, ratio) = &chunk[idx];
+            let active = view.tab == *target_tab;
+            let frame = card_frame(p).stroke(Stroke::new(
+                if active { 1.5_f32 } else { 1.0_f32 },
+                if active { p.accent } else { p.border },
+            ));
+            let resp = frame.show(col_ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.set_min_height(84.0);
+                ui.horizontal(|ui| {
+                    icon(ui, *ic, 14.0, *col);
+                    ui.label(RichText::new(title).size(FONT_META).color(p.text_secondary));
+                });
+                ui.add_space(SPACE_1);
+                ui.label(
+                    RichText::new(value)
+                        .monospace()
+                        .strong()
+                        .size(FONT_DISPLAY)
+                        .color(*col),
+                );
+                if let Some(r) = *ratio {
+                    ui.add_space(SPACE_1);
+                    render_animated_bar(
+                        ui,
+                        ui.make_persistent_id("coverage_kpi_bar"),
+                        r,
+                        4.0,
+                        p.accent,
+                        p.border_subtle,
+                    );
+                }
+            });
+            if col_ui
+                .interact(
+                    resp.response.rect,
+                    col_ui.make_persistent_id(("cov_kpi_tile", r_idx, idx)),
+                    egui::Sense::click(),
+                )
+                .clicked()
+            {
+                view.tab = *target_tab;
+                view.page = 0;
+                if *target_tab == CoverageFilterTab::Unselected {
+                    *only_selected_uncovered = false;
+                }
+            }
+        });
+    }
+
+    ui.add_space(SPACE_3);
+
+    // 1b) 顶部覆盖口径说明与轮次选择器卡
     card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -144,45 +268,6 @@ pub fn render(
                 p.card_alt,
                 p.border,
             );
-            render_pill(
-                ui,
-                &format!(
-                    "{} {}",
-                    if locale == Locale::EnUs { "Selected" } else { "本轮选中" },
-                    cov.selected_count
-                ),
-                p.info_fg,
-                p.info_bg,
-                p.info_fg,
-            );
-            render_pill(
-                ui,
-                &format!(
-                    "{} {}",
-                    if locale == Locale::EnUs { "Covered" } else { "已覆盖" },
-                    cov.covered.len()
-                ),
-                p.accent,
-                p.accent_soft,
-                p.accent,
-            );
-            let sel_uncov_lbl = translate(
-                locale,
-                "gui.coverage.selected_uncovered",
-                &[&selected_uncovered_count.to_string()],
-            );
-            if selected_uncovered_count > 0 {
-                render_pill(ui, &sel_uncov_lbl, p.warning_fg, p.warning_bg, p.warning_fg);
-            } else {
-                render_pill(ui, &sel_uncov_lbl, p.text_secondary, p.card_alt, p.border);
-            }
-            let cat_unsel_lbl = translate(
-                locale,
-                "gui.coverage.catalog_unselected",
-                &[&unselected_catalog_count.to_string()],
-            );
-            render_pill(ui, &cat_unsel_lbl, p.text_muted, p.card_alt, p.border_subtle);
-
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // L5：覆盖页顶部轮次选择器
                 top_bar::run_picker_combo(ui, state, locale, "coverage_run_picker", actions);

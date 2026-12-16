@@ -309,12 +309,12 @@ pub fn hero_banner(
     let has_run = props.run.is_some();
     let card_h = if has_run {
         if compact {
-            274.0
+            296.0
         } else {
             238.0
         }
     } else if compact {
-        112.0
+        192.0
     } else {
         88.0
     };
@@ -322,7 +322,7 @@ pub fn hero_banner(
     let (card_rect, _) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::hover());
     paint_hero_sky_and_globe(ui, card_rect, props.animate, 18.0);
 
-    // 左侧文案与主行动区（桌面端占 ≤64% 宽，完整让出右侧发光 3D 地球；窄屏全宽）
+    // 左侧文案与主行动区（桌面端占 ≤58% 宽，彻底避免与右侧完整 3D 球体及节点重叠；窄屏全宽并配深色渐变遮罩）
     let pad_x = if compact { 16.0 } else { 26.0 };
     let pad_y = if has_run {
         if compact {
@@ -336,13 +336,13 @@ pub fn hero_banner(
     let copy_w = if compact {
         (card_rect.width() - pad_x * 2.0).max(180.0)
     } else {
-        (card_rect.width() * 0.64 - pad_x).max(320.0)
+        (card_rect.width() * 0.58 - pad_x).max(320.0)
     };
     let copy_rect = Rect::from_min_max(
         pos2(card_rect.left() + pad_x, card_rect.top() + pad_y),
         pos2(
             (card_rect.left() + pad_x + copy_w).min(card_rect.right() - pad_x),
-            card_rect.bottom() - 12.0,
+            card_rect.bottom() - 8.0,
         ),
     );
 
@@ -499,45 +499,111 @@ pub fn hero_banner(
                 }
             });
         } else {
-            // 空闲态英雄卡（保持紧凑，不重复主 CTA，让下方检测范围与分组列表首屏完整可见）
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
-                icon(ui, IconKind::Globe, 14.0, hc.status_icon);
-                ui.label(
-                    RichText::new(translate(locale, "gui.overview.hero.idle_title", &[]))
-                        .size(if compact { 18.0 } else { 20.0 })
-                        .strong()
-                        .color(hc.title),
+            // 空闲态英雄卡（窄屏将文案收拢在左侧 68% 暗化护眼区，避免压上右侧亮蓝地球；桌面保持原紧凑高度）
+            if compact {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    icon(ui, IconKind::Globe, 14.0, hc.status_icon);
+                    ui.label(
+                        RichText::new(translate(locale, "gui.overview.hero.idle_title", &[]))
+                            .size(18.0)
+                            .strong()
+                            .color(hc.title),
+                    );
+                });
+                ui.add_space(3.0);
+                egui::Frame::none()
+                    .fill(hc.disclaimer_bg)
+                    .rounding(Rounding::same(99.0))
+                    .inner_margin(Margin::symmetric(8.0, 2.0))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(translate(locale, "gui.overview.hero.live_zero", &[]))
+                                .size(11.5)
+                                .strong()
+                                .color(hc.status_fg),
+                        );
+                    });
+                ui.add_space(4.0);
+                ui.allocate_ui_with_layout(
+                    vec2((copy_w * 0.68).max(185.0), 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(translate(
+                                    locale,
+                                    "gui.overview.hero.idle_desc",
+                                    &[],
+                                ))
+                                .size(12.5)
+                                .color(hc.subtitle),
+                            )
+                            .wrap(),
+                        );
+                    },
                 );
-                ui.label(RichText::new("|").size(12.0).color(hc.divider));
-                ui.label(
-                    RichText::new(translate(locale, "gui.overview.hero.live_zero", &[]))
-                        .size(12.0)
-                        .strong()
-                        .color(hc.status_fg),
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 2.0);
+                    icon(ui, IconKind::Globe, 14.0, hc.status_icon);
+                    ui.label(
+                        RichText::new(translate(locale, "gui.overview.hero.idle_title", &[]))
+                            .size(20.0)
+                            .strong()
+                            .color(hc.title),
+                    );
+                    ui.label(RichText::new("|").size(12.0).color(hc.divider));
+                    ui.label(
+                        RichText::new(translate(locale, "gui.overview.hero.live_zero", &[]))
+                            .size(12.0)
+                            .strong()
+                            .color(hc.status_fg),
+                    );
+                });
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(translate(locale, "gui.overview.hero.idle_desc", &[]))
+                            .size(12.5)
+                            .color(hc.subtitle),
+                    )
+                    .wrap(),
                 );
-            });
-            ui.add_space(2.0);
+            }
+        }
+
+        // 底行装饰声明（红线：始终可见，禁止误解为真实路由或出口位置；窄屏放入半透明深底条确保高对比度）
+        ui.add_space(if has_run { 8.0 } else { 6.0 });
+        if compact {
+            egui::Frame::none()
+                .fill(hc.disclaimer_bg)
+                .rounding(Rounding::same(6.0))
+                .inner_margin(Margin::symmetric(8.0, 4.0))
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(translate(
+                                locale,
+                                "gui.overview.hero.decorative_note",
+                                &[],
+                            ))
+                            .size(11.0)
+                            .color(hc.disclaimer),
+                        )
+                        .wrap(),
+                    );
+                });
+        } else {
             ui.add(
                 egui::Label::new(
-                    RichText::new(translate(locale, "gui.overview.hero.idle_desc", &[]))
-                        .size(12.5)
-                        .color(hc.subtitle),
+                    RichText::new(translate(locale, "gui.overview.hero.decorative_note", &[]))
+                        .size(11.0)
+                        .color(hc.disclaimer),
                 )
                 .wrap(),
             );
         }
-
-        // 底行装饰声明（红线：始终可见，禁止误解为真实路由或出口位置；正常流式排布避免与 CTA 重叠）
-        ui.add_space(if has_run { 8.0 } else { 4.0 });
-        ui.add(
-            egui::Label::new(
-                RichText::new(translate(locale, "gui.overview.hero.decorative_note", &[]))
-                    .size(11.0)
-                    .color(hc.disclaimer),
-            )
-            .wrap(),
-        );
     });
 
     // 右下角磨砂浮窗按钮：「覆盖明细 ›」（与原型 `.coverage-float` 一致）
@@ -1182,7 +1248,7 @@ pub fn dual_stack_paths_card(
                     ))
                     .clicked()
                 {
-                    actions.push(UiAction::SwitchTab(ActiveTab::Guard));
+                    actions.push(UiAction::SwitchTab(ActiveTab::Links));
                 }
             });
         });

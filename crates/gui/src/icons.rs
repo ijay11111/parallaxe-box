@@ -30,6 +30,9 @@ pub enum IconKind {
     Info,
     Plugin,
     Spark,
+    Link,
+    Terminal,
+    Book,
 }
 
 /// 在给定矩形中绘制矢量图标。
@@ -295,6 +298,44 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, kind: IconKind, color: Co
                 [pos2(c.x, c.y - r * 0.1), pos2(c.x, c.y + r * 0.48)],
                 stroke,
             );
+        }
+        IconKind::Link => {
+            // 链路双环连接
+            let left = Rect::from_center_size(pos2(c.x - r * 0.38, c.y), vec2(r * 0.95, r * 0.72));
+            let right = Rect::from_center_size(pos2(c.x + r * 0.38, c.y), vec2(r * 0.95, r * 0.72));
+            painter.rect_stroke(left, Rounding::same(r * 0.36), stroke);
+            painter.rect_stroke(right, Rounding::same(r * 0.36), stroke);
+        }
+        IconKind::Terminal => {
+            // 终端提示符 >_
+            let box_r = Rect::from_center_size(c, vec2(r * 1.75, r * 1.4));
+            painter.rect_stroke(box_r, Rounding::same(2.5), stroke);
+            let chev = vec![
+                pos2(c.x - r * 0.48, c.y - r * 0.28),
+                pos2(c.x - r * 0.1, c.y),
+                pos2(c.x - r * 0.48, c.y + r * 0.28),
+            ];
+            painter.add(egui::Shape::line(chev, stroke));
+            painter.line_segment(
+                [
+                    pos2(c.x + r * 0.08, c.y + r * 0.25),
+                    pos2(c.x + r * 0.52, c.y + r * 0.25),
+                ],
+                stroke,
+            );
+        }
+        IconKind::Book => {
+            // 展开参考手册
+            let left_page = Rect::from_min_max(
+                pos2(c.x - r * 0.88, c.y - r * 0.72),
+                pos2(c.x, c.y + r * 0.72),
+            );
+            let right_page = Rect::from_min_max(
+                pos2(c.x, c.y - r * 0.72),
+                pos2(c.x + r * 0.88, c.y + r * 0.72),
+            );
+            painter.rect_stroke(left_page, Rounding::same(1.5), stroke);
+            painter.rect_stroke(right_page, Rounding::same(1.5), stroke);
         }
         IconKind::Spark => {
             // 四角星（AI/智能）+ 右侧小点

@@ -351,8 +351,8 @@ pub fn visible_target_order(
         .into_iter()
         .filter(|r| matches_group(&r.target))
         .collect();
-    if state.sort_order == ServiceSortOrder::AttentionFirst && !run.running {
-        rows.sort_by_key(|r| priority(r));
+    if !run.running {
+        sort_result_rows(&mut rows, run, state.sort_order);
     }
     let mut ids: Vec<String> = rows.into_iter().map(|r| r.target.clone()).collect();
     ids.extend(
@@ -379,6 +379,43 @@ pub(super) fn priority(r: &ResultRecord) -> u8 {
         order.min(2)
     } else {
         order
+    }
+}
+
+/// N11：按用户选择的 4 种排序方式整理结果行（纯 GUI 视图排序，绝不修改核心判定或统计）。
+fn sort_result_rows(rows: &mut [&ResultRecord], run: &RunView, order: ServiceSortOrder) {
+    match order {
+        ServiceSortOrder::SelectionOrder => {}
+        ServiceSortOrder::AttentionFirst => {
+            rows.sort_by_key(|r| priority(r));
+        }
+        ServiceSortOrder::NameOrder => {
+            rows.sort_by(|a, b| {
+                service_name(&a.target)
+                    .to_ascii_lowercase()
+                    .cmp(&service_name(&b.target).to_ascii_lowercase())
+                    .then_with(|| a.target.cmp(&b.target))
+            });
+        }
+        ServiceSortOrder::NewestFirst => {
+            rows.sort_by(|a, b| {
+                let a_inh = run.is_inherited_result(&a.target);
+                let b_inh = run.is_inherited_result(&b.target);
+                let a_ts = a
+                    .evidence
+                    .iter()
+                    .map(|e| e.observed_at.as_str())
+                    .max()
+                    .unwrap_or("");
+                let b_ts = b
+                    .evidence
+                    .iter()
+                    .map(|e| e.observed_at.as_str())
+                    .max()
+                    .unwrap_or("");
+                a_inh.cmp(&b_inh).then_with(|| b_ts.cmp(a_ts))
+            });
+        }
     }
 }
 
@@ -1429,12 +1466,14 @@ pub fn render(
                     }
                 });
             let sort_lbl = match state.sort_order {
-                ServiceSortOrder::SelectionOrder => {
-                    translate(locale, "gui.matrix.sort.source", &[])
-                }
                 ServiceSortOrder::AttentionFirst => {
                     translate(locale, "gui.matrix.sort.attention", &[])
                 }
+                ServiceSortOrder::SelectionOrder => {
+                    translate(locale, "gui.matrix.sort.source", &[])
+                }
+                ServiceSortOrder::NameOrder => translate(locale, "gui.matrix.sort.name", &[]),
+                ServiceSortOrder::NewestFirst => translate(locale, "gui.matrix.sort.newest", &[]),
             };
             ui.add_enabled_ui(!is_running, |ui| {
                 egui::ComboBox::from_id_salt("svc_sort_order")
@@ -1442,13 +1481,23 @@ pub fn render(
                     .show_ui(ui, |ui| {
                         ui.selectable_value(
                             &mut state.sort_order,
+                            ServiceSortOrder::AttentionFirst,
+                            translate(locale, "gui.matrix.sort.attention", &[]),
+                        );
+                        ui.selectable_value(
+                            &mut state.sort_order,
                             ServiceSortOrder::SelectionOrder,
                             translate(locale, "gui.matrix.sort.source", &[]),
                         );
                         ui.selectable_value(
                             &mut state.sort_order,
-                            ServiceSortOrder::AttentionFirst,
-                            translate(locale, "gui.matrix.sort.attention", &[]),
+                            ServiceSortOrder::NameOrder,
+                            translate(locale, "gui.matrix.sort.name", &[]),
+                        );
+                        ui.selectable_value(
+                            &mut state.sort_order,
+                            ServiceSortOrder::NewestFirst,
+                            translate(locale, "gui.matrix.sort.newest", &[]),
                         );
                     });
             });
@@ -1675,8 +1724,8 @@ pub fn render(
         .filter(|r| matches_group(&r.target))
         .filter(|r| !only_inherited || run.is_inherited_result(&r.target))
         .collect();
-    if state.sort_order == ServiceSortOrder::AttentionFirst && !run.running {
-        rows.sort_by_key(|r| priority(r));
+    if !run.running {
+        sort_result_rows(&mut rows, run, state.sort_order);
     }
 
     let open_rows = if only_inherited {

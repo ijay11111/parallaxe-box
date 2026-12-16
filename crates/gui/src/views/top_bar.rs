@@ -887,6 +887,62 @@ pub fn run_context_bar(
     .hline(r.x_range(), r.bottom(), Stroke::new(1.0_f32, p.border));
 }
 
+/// N12：折叠态侧栏图标按钮（居中矢量图标 + 悬停完整名称提示 + 可选右上角计数小红点）。
+pub fn sidebar_nav_collapsed(
+    ui: &mut Ui,
+    p: Palette,
+    kind: IconKind,
+    tooltip: &str,
+    selected: bool,
+    badge_count: Option<usize>,
+) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(vec2(40.0, 36.0), Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            tooltip,
+        )
+    });
+    let sel_t = ui
+        .ctx()
+        .animate_bool_with_time(response.id.with("snavc_sel"), selected, 0.16);
+    let hov_t =
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("snavc_hov"), response.hovered(), 0.12);
+    let fg = lerp_color(
+        lerp_color(p.text_secondary, p.text_primary, hov_t),
+        p.accent,
+        sel_t,
+    );
+    let base_fill = lerp_color(Color32::TRANSPARENT, p.surface_hover, hov_t);
+    let fill = lerp_color(base_fill, p.accent_soft, sel_t);
+    let stroke = if selected {
+        Stroke::new(1.0_f32, p.accent.gamma_multiply(0.35))
+    } else {
+        Stroke::NONE
+    };
+    ui.painter()
+        .rect(r, Rounding::same(RADIUS_MD), fill, stroke);
+    if sel_t > 0.05 {
+        let bar =
+            Rect::from_center_size(pos2(r.left() + 2.5, r.center().y), vec2(3.0, 16.0 * sel_t));
+        ui.painter().rect_filled(bar, Rounding::same(2.0), p.accent);
+    }
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(r.center(), vec2(16.0, 16.0)),
+        kind,
+        fg,
+    );
+    if badge_count.is_some_and(|n| n > 0) {
+        ui.painter()
+            .circle_filled(pos2(r.right() - 7.0, r.top() + 8.0), 3.5, p.warning_fg);
+    }
+    response.on_hover_text(tooltip)
+}
+
 /// 侧栏导航项（带可选右侧计数角标，如「服务矩阵」的需复核计数）。
 pub fn sidebar_nav_with_badge(
     ui: &mut Ui,

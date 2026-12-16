@@ -13,8 +13,9 @@ use crate::icons::{icon, IconKind};
 use crate::layout::ActiveTab;
 use crate::state::AppState;
 use crate::theme::{
-    btn_filled, card_frame, family_label, render_pill, Palette, ThemeMode, FONT_BODY, FONT_META,
-    FONT_TITLE, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    btn_filled, btn_outlined, card_frame, family_label, kv_row, render_admonition,
+    render_modal_scrim, render_pill, subtle_well_frame, Palette, ThemeMode, FONT_BODY, FONT_META,
+    FONT_TITLE, RADIUS_LG, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
 };
 use crate::views::{service_matrix::service_name, top_bar, UiAction};
 
@@ -379,6 +380,7 @@ fn render_paged_group(
             now_str,
             checked_targets,
             p,
+            locale,
             show_tech,
             actions,
         );
@@ -406,6 +408,7 @@ fn render_drawer_row(
     now_str: &str,
     checked_targets: &mut BTreeSet<String>,
     p: Palette,
+    locale: Locale,
     show_tech: bool,
     actions: &mut Vec<UiAction>,
 ) {
@@ -458,6 +461,17 @@ fn render_drawer_row(
             actions.push(UiAction::SelectTarget(target.id().to_string()));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // N13：目录详情只读弹窗入口
+            if ui
+                .small_button(
+                    RichText::new(translate(locale, "gui.catalog.detail.btn", &[]))
+                        .size(11.0)
+                        .color(p.accent),
+                )
+                .clicked()
+            {
+                actions.push(UiAction::OpenTargetCatalogDetail(target.id().to_string()));
+            }
             let (tag, col) = if admission.admitted {
                 ("准入", p.ok_fg)
             } else {
@@ -466,4 +480,294 @@ fn render_drawer_row(
             ui.label(RichText::new(tag).size(10.5).color(col));
         });
     });
+}
+
+/// N13：目录详情只读弹窗（对齐原型 `staticTargetDialog()`，严格只展示 Registry 已有字段，不发包、不改判定）。
+pub fn render_catalog_detail_modal(
+    ctx: &egui::Context,
+    registry: &Registry,
+    target_id: &str,
+    theme: ThemeMode,
+    locale: Locale,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(target) = registry.get(target_id) else {
+        actions.push(UiAction::CloseTargetCatalogDetail);
+        return;
+    };
+    let p = Palette::for_theme(theme);
+    render_modal_scrim(ctx, "catalog_detail_scrim", p);
+    let screen = ctx.screen_rect();
+    let max_w = (screen.width() - 28.0).clamp(280.0, 560.0);
+    let max_h = (screen.height() - 64.0).clamp(280.0, 620.0);
+    let now_str = parallaxe_core::state::format_time(time::OffsetDateTime::now_utc());
+    let admission = registry.admission(target, false, &now_str);
+    let host = target.host();
+    let svc_key = format!("svc:{}", target.id());
+    let host_key = format!("host:{host}");
+    let deps: Vec<_> = registry
+        .dependencies
+        .edges
+        .iter()
+        .filter(|e| {
+            e.src == svc_key
+                || e.dst == svc_key
+                || (!host.is_empty() && (e.src == host_key || e.dst == host_key))
+        })
+        .collect();
+    let elig_count = registry
+        .eligibility
+        .matching(target.id(), Some(&target.raw.family))
+        .len();
+
+    let mut keep_open = true;
+    egui::Window::new(format!(
+        "{} · {}",
+        service_name(target.id()),
+        translate(locale, "gui.catalog.detail.title", &[])
+    ))
+    .id(egui::Id::new("catalog_detail_modal"))
+    .collapsible(false)
+    .resizable(false)
+    .open(&mut keep_open)
+    .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+    .fixed_size(vec2(max_w, max_h))
+    .frame(
+        egui::Frame::window(&ctx.style())
+            .fill(p.card)
+            .stroke(egui::Stroke::new(1.0_f32, p.border))
+            .rounding(egui::Rounding::same(RADIUS_LG))
+            .inner_margin(egui::Margin::same(SPACE_4)),
+    )
+    .show(ctx, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            paint_service_brand_icon(ui, target.id(), 24.0, p);
+            ui.label(
+                RichText::new(service_name(target.id()))
+                    .strong()
+                    .size(FONT_TITLE)
+                    .color(p.text_primary),
+            );
+            render_pill(
+                ui,
+                if target.raw.protected {
+                    if locale == Locale::EnUs { "Protected" } else { "受保护" }
+                } else if locale == Locale::EnUs {
+                    "Dependency review"
+                } else {
+                    "按依赖审核"
+                },
+                if target.raw.protected { p.warning_fg } else { p.text_secondary },
+                if target.raw.protected { p.warning_bg } else { p.card_alt },
+                if target.raw.protected { p.warning_fg } else { p.border },
+            );
+            render_pill(
+                ui,
+                if admission.admitted {
+                    if locale == Locale::EnUs { "Admitted" } else { "已准入" }
+                } else if locale == Locale::EnUs {
+                    "Not admitted"
+                } else {
+                    "待准入"
+                },
+                if admission.admitted { p.ok_fg } else { p.text_secondary },
+                if admission.admitted { p.ok_bg } else { p.card_alt },
+                if admission.admitted { p.ok_fg } else { p.border },
+            );
+        });
+
+        ui.add_space(SPACE_2);
+
+        ScrollArea::vertical()
+            .id_salt("catalog_detail_scroll")
+            .max_height((max_h - 110.0).max(160.0))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let lw = 112.0;
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Target ID" } else { "目标标识" },
+                    lw,
+                    target.id(),
+                    true,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Group / Family" } else { "分组 / 族" },
+                    lw,
+                    &format!(
+                        "{} ({} / {})",
+                        family_label(&target.raw.family),
+                        target.raw.group,
+                        target.raw.family
+                    ),
+                    false,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Public URL" } else { "公开入口 URL" },
+                    lw,
+                    &target.raw.url,
+                    true,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Host" } else { "域名主机" },
+                    lw,
+                    if host.is_empty() { "—" } else { &host },
+                    true,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Surface" } else { "观测表面" },
+                    lw,
+                    &target.raw.surface,
+                    false,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Bound readers" } else { "绑定信号规则" },
+                    lw,
+                    &if target.raw.signals.is_empty() {
+                        "—".to_string()
+                    } else {
+                        target.raw.signals.join(", ")
+                    },
+                    true,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Redirect cap" } else { "最大跳转次数" },
+                    lw,
+                    &target.max_redirects().to_string(),
+                    true,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Verification" } else { "目录核验" },
+                    lw,
+                    &target.raw.verification,
+                    true,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Confidence" } else { "默认可信度" },
+                    lw,
+                    &format!("{:?} · {}", target.raw.confidence, target.raw.confidence_basis),
+                    false,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Admission" } else { "准入状态" },
+                    lw,
+                    &format!(
+                        "{} ({})",
+                        if admission.admitted { "ADMITTED" } else { "SKIPPED" },
+                        admission.reason.unwrap_or("OK")
+                    ),
+                    true,
+                );
+                kv_row(
+                    ui,
+                    p,
+                    if locale == Locale::EnUs { "Eligibility notes" } else { "资格说明条数" },
+                    lw,
+                    &elig_count.to_string(),
+                    true,
+                );
+
+                if !target.raw.failure.trim().is_empty() {
+                    ui.add_space(SPACE_2);
+                    render_admonition(ui, p.info_bg, p.info_fg, |ui| {
+                        ui.label(
+                            RichText::new(if locale == Locale::EnUs {
+                                "Signal limitations"
+                            } else {
+                                "信号缺失与限制条件"
+                            })
+                            .strong()
+                            .size(FONT_META)
+                            .color(p.info_fg),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&target.raw.failure)
+                                    .size(FONT_META)
+                                    .color(p.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+
+                ui.add_space(SPACE_2);
+                subtle_well_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(if locale == Locale::EnUs {
+                            format!("Registered dependencies ({})", deps.len())
+                        } else {
+                            format!("已登记的依赖关系（{}）", deps.len())
+                        })
+                        .strong()
+                        .size(FONT_META)
+                        .color(p.text_secondary),
+                    );
+                    if deps.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if locale == Locale::EnUs {
+                                    "No explicit dependency edges registered; exclusivity remains unverified."
+                                } else {
+                                    "当前目录条目没有显式依赖边，专属性待证实。"
+                                })
+                                .size(FONT_META)
+                                .color(p.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        for edge in deps.iter().take(16) {
+                            ui.label(
+                                RichText::new(format!(
+                                    "• {} -> {} [{}]",
+                                    edge.src, edge.dst, edge.kind
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(p.text_primary),
+                            );
+                        }
+                    }
+                });
+            });
+
+        ui.add_space(SPACE_2);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if btn_outlined(
+                ui,
+                p,
+                &translate(locale, "gui.guard.modal.close", &[]),
+                true,
+            )
+            .clicked()
+            {
+                actions.push(UiAction::CloseTargetCatalogDetail);
+            }
+        });
+    });
+    if !keep_open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        actions.push(UiAction::CloseTargetCatalogDetail);
+    }
 }

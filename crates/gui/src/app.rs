@@ -46,9 +46,10 @@ use crate::views::plan::PlanDraft;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::views::settings_plugins;
 use crate::views::{
-    ai_debug_panel, check_panel, coverage_panel, default_bundle_panel, distribution_mode_panel,
-    explain_drawer, guard_panel, overview_minimal, overview_normal, preflight_modal,
-    service_matrix, settings_page, target_tree, timeline_view, top_bar, UiAction,
+    agent_panel, ai_debug_panel, check_panel, coverage_panel, default_bundle_panel,
+    distribution_mode_panel, explain_drawer, guard_panel, guide_panel, impact_panel, link_panel,
+    overview_minimal, overview_normal, preflight_modal, service_matrix, settings_page, target_tree,
+    timeline_view, top_bar, UiAction,
 };
 
 fn format_restore_notice(
@@ -183,6 +184,15 @@ pub struct ParallaxeGuiApp {
     overview_service_tab: overview_normal::OverviewServiceTab,
     /// beta3 L2：覆盖明细页 6 筛选页签 + 搜索 + 分页状态。
     coverage_view: coverage_panel::CoverageViewState,
+    /// beta3 N3/N7/N9/N14：服务影响、链路体检、Agent 与 CLI、历史并排对比状态。
+    impact_view: impact_panel::ImpactViewState,
+    link_view: link_panel::LinkViewState,
+    agent_view: agent_panel::AgentViewState,
+    timeline_compare: timeline_view::TimelineCompareState,
+    /// beta3 N12：侧栏折叠状态（会话内保持，桌面宽屏切换图标窄条）。
+    sidebar_collapsed: bool,
+    /// beta3 N13：当前打开的只读目录详情弹窗目标 ID。
+    catalog_detail_target_id: Option<String>,
     /// beta3 返工 A：尊重减少动效偏好（开启后关闭地球流光与页面淡入，保留静态展示）。
     reduced_motion: bool,
     /// beta3 返工 C：205ms ease-out 页面切换淡入计时器。
@@ -346,6 +356,12 @@ impl ParallaxeGuiApp {
             finder_selected_idx: 0,
             overview_service_tab: overview_normal::OverviewServiceTab::default(),
             coverage_view: coverage_panel::CoverageViewState::default(),
+            impact_view: impact_panel::ImpactViewState::default(),
+            link_view: link_panel::LinkViewState::default(),
+            agent_view: agent_panel::AgentViewState::default(),
+            timeline_compare: timeline_view::TimelineCompareState::default(),
+            sidebar_collapsed: false,
+            catalog_detail_target_id: None,
             reduced_motion: false,
             last_rendered_tab: ActiveTab::Overview,
             tab_transition_start: None,
@@ -1111,6 +1127,52 @@ impl ParallaxeGuiApp {
     /// 测试/验收：打开或关闭 Ctrl+K 快速跳转对话框。
     pub fn set_finder_open_for_test(&mut self, open: bool) {
         self.finder_open = open;
+    }
+
+    /// 测试/验收：打开快速跳转并预填查询词（验证 N15 域名与分组搜索）。
+    pub fn open_finder_with_query_for_test(&mut self, query: impl Into<String>) {
+        self.finder_open = true;
+        self.finder_query = query.into();
+        self.finder_selected_idx = 0;
+    }
+
+    /// 测试/验收：切换或读取侧栏折叠态（N12）。
+    pub fn set_sidebar_collapsed_for_test(&mut self, collapsed: bool) {
+        self.sidebar_collapsed = collapsed;
+    }
+
+    pub fn sidebar_collapsed_for_test(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    /// 测试/验收：打开只读目录详情弹窗（N13）。
+    pub fn open_catalog_detail_for_test(&mut self, target_id: Option<String>) {
+        self.catalog_detail_target_id = target_id;
+    }
+
+    /// 测试/验收：展开链路体检页 N14 只读 DNS 示例卡。
+    pub fn set_link_dns_sim_expanded_for_test(&mut self, expanded: bool) {
+        self.link_view.dns_sim_expanded = expanded;
+    }
+
+    /// 测试/验收：展开历史页 N8 并排对比两轮区。
+    pub fn set_timeline_compare_expanded_for_test(&mut self, expanded: bool) {
+        self.timeline_compare.expanded = expanded;
+    }
+
+    /// 测试/验收：设置服务矩阵排序方式（N11）。
+    pub fn set_sort_order_for_test(&mut self, order: crate::state::ServiceSortOrder) {
+        self.state.sort_order = order;
+    }
+
+    /// 测试/验收：切换 Agent 页子页签（N9b）。
+    pub fn set_agent_subtab_for_test(&mut self, tab: agent_panel::AgentSubTab) {
+        self.agent_view.tab = tab;
+    }
+
+    /// 测试/验收：打开服务影响页指定目标的只读模型卡片（N7）。
+    pub fn set_impact_model_target_for_test(&mut self, target_id: Option<String>) {
+        self.impact_view.model_target_id = target_id;
     }
 
     pub fn set_about_modal_open(&mut self, open: bool) {
@@ -2117,6 +2179,15 @@ impl ParallaxeGuiApp {
                     self.finder_open = false;
                     self.finder_query.clear();
                 }
+                UiAction::ToggleSidebarCollapse => {
+                    self.sidebar_collapsed = !self.sidebar_collapsed;
+                }
+                UiAction::OpenTargetCatalogDetail(tid) => {
+                    self.catalog_detail_target_id = Some(tid);
+                }
+                UiAction::CloseTargetCatalogDetail => {
+                    self.catalog_detail_target_id = None;
+                }
                 UiAction::JumpToServiceBucket(bucket) => {
                     self.state.clear_filters();
                     self.state.filter_bucket = bucket;
@@ -2283,6 +2354,17 @@ impl ParallaxeGuiApp {
                 self.finder_query.clear();
             }
         }
+        // N13：目录详情只读弹窗（Registry 已有字段，零发包、不改判定）
+        if let Some(detail_tid) = self.catalog_detail_target_id.clone() {
+            target_tree::render_catalog_detail_modal(
+                ctx,
+                &self.registry,
+                &detail_tid,
+                effective_theme,
+                locale,
+                &mut actions,
+            );
+        }
 
         // 统一返回键 / Escape 处理（不抢占已打开的下拉弹出层与 F3 确认弹窗）
         if !ctx.memory(|m| m.any_popup_open())
@@ -2388,10 +2470,18 @@ impl ParallaxeGuiApp {
                             let selected = self.active_tab == page
                                 || (tab == MobileTab::Services
                                     && self.active_tab == ActiveTab::Coverage)
+                                || (tab == MobileTab::Plan
+                                    && matches!(
+                                        self.active_tab,
+                                        ActiveTab::Links | ActiveTab::Impact
+                                    ))
                                 || (tab == MobileTab::Settings
                                     && matches!(
                                         self.active_tab,
-                                        ActiveTab::Timeline | ActiveTab::Import
+                                        ActiveTab::Timeline
+                                            | ActiveTab::Import
+                                            | ActiveTab::Agent
+                                            | ActiveTab::Guide
                                     ));
                             let lbl = tab.label_localized(locale);
                             if top_bar::mobile_nav_item(ui, p, ic, &lbl, selected, w).clicked() {
@@ -2533,37 +2623,69 @@ impl ParallaxeGuiApp {
                 });
         }
         if spec.tier == ViewportTier::Wide {
+            let collapsed = self.sidebar_collapsed;
+            let side_w = if collapsed { 64.0 } else { 208.0 };
+            let side_margin = if collapsed { SPACE_2 } else { SPACE_4 };
             let side_panel = egui::SidePanel::left("workbench_nav")
                 .resizable(false)
-                .exact_width(200.0)
-                .frame(egui::Frame::none().fill(p.sidebar).inner_margin(SPACE_4))
+                .exact_width(side_w)
+                .frame(
+                    egui::Frame::none()
+                        .fill(p.sidebar)
+                        .inner_margin(side_margin),
+                )
                 .show(ctx, |ui| {
                     ui.add_space(SPACE_1);
-                    ui.horizontal(|ui| {
-                        ui.add_space(SPACE_2);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(translate(locale, "gui.nav.workbench", &[]))
-                                    .size(FONT_TITLE)
-                                    .strong()
-                                    .color(p.text_primary),
-                            );
-                            ui.label(
-                                RichText::new(translate(locale, "gui.nav.readonly_badge", &[]))
-                                    .size(FONT_META)
-                                    .color(p.text_muted),
+                    if collapsed {
+                        ui.vertical_centered(|ui| {
+                            if top_bar::sidebar_nav_collapsed(
+                                ui,
+                                p,
+                                IconKind::ChevronRight,
+                                &translate(locale, "gui.nav.expand", &[]),
+                                false,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::ToggleSidebarCollapse);
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.add_space(SPACE_2);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(translate(locale, "gui.nav.workbench", &[]))
+                                        .size(FONT_TITLE)
+                                        .strong()
+                                        .color(p.text_primary),
+                                );
+                                ui.label(
+                                    RichText::new(translate(locale, "gui.nav.readonly_badge", &[]))
+                                        .size(FONT_META)
+                                        .color(p.text_muted),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn_resp = top_bar::sidebar_nav_collapsed(
+                                        ui,
+                                        p,
+                                        IconKind::ChevronLeft,
+                                        &translate(locale, "gui.nav.collapse", &[]),
+                                        false,
+                                        None,
+                                    );
+                                    if btn_resp.clicked() {
+                                        actions.push(UiAction::ToggleSidebarCollapse);
+                                    }
+                                },
                             );
                         });
-                    });
+                    }
 
-                    // 分组 1：核心诊断（工作台主入口 + 服务矩阵需复核角标 + 覆盖明细 + 处置中心）
-                    ui.add_space(SPACE_5);
-                    top_bar::sidebar_group_label(
-                        ui,
-                        p,
-                        &translate(locale, "gui.nav.group.core", &[]),
-                    );
-                    ui.spacing_mut().item_spacing.y = SPACE_1;
                     let attention_badge = self.state.active_run().and_then(|r| {
                         if r.running {
                             None
@@ -2574,169 +2696,320 @@ impl ParallaxeGuiApp {
                             (n > 0).then_some(n)
                         }
                     });
-                    for (tab, label_text, badge) in [
-                        (
-                            ActiveTab::Overview,
-                            translate(locale, "gui.nav.dashboard", &[]),
-                            None,
-                        ),
-                        (
-                            ActiveTab::Services,
-                            ActiveTab::Services.label_localized(locale),
-                            attention_badge,
-                        ),
-                        (
-                            ActiveTab::Coverage,
-                            ActiveTab::Coverage.label_localized(locale),
-                            None,
-                        ),
-                        (
-                            ActiveTab::Guard,
-                            translate(locale, "gui.nav.guard_center", &[]),
-                            None,
-                        ),
-                    ] {
-                        let current = self.active_tab == tab;
-                        if top_bar::sidebar_nav_with_badge(
-                            ui,
-                            p,
-                            tab_icon(tab),
-                            &label_text,
-                            current && !self.catalog_drawer_open,
-                            ui.available_width(),
-                            badge,
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::SwitchTab(tab));
-                        }
-                    }
 
-                    // 分组 2：数据与扩展
-                    ui.add_space(SPACE_5);
-                    top_bar::sidebar_group_label(
-                        ui,
-                        p,
-                        &translate(locale, "gui.nav.group.data", &[]),
-                    );
-                    for (tab, label_key) in [
-                        (ActiveTab::Import, "gui.nav.import"),
-                        (ActiveTab::Timeline, "gui.nav.history"),
-                    ] {
-                        let current = self.active_tab == tab;
-                        let lbl = translate(locale, label_key, &[]);
-                        if top_bar::sidebar_nav(
-                            ui,
-                            p,
-                            tab_icon(tab),
-                            &lbl,
-                            current && !self.catalog_drawer_open,
-                            ui.available_width(),
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::SwitchTab(tab));
-                        }
-                    }
-
-                    // 分组 3：工具与偏好
-                    ui.add_space(SPACE_5);
-                    top_bar::sidebar_group_label(
-                        ui,
-                        p,
-                        &translate(locale, "gui.nav.group.tools", &[]),
-                    );
-                    if top_bar::sidebar_nav(
-                        ui,
-                        p,
-                        IconKind::Catalog,
-                        &translate(locale, "gui.nav.catalog", &[]),
-                        self.catalog_drawer_open,
-                        ui.available_width(),
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ToggleCatalogDrawer);
-                    }
-                    if top_bar::sidebar_nav(
-                        ui,
-                        p,
-                        IconKind::Settings,
-                        &translate(locale, "gui.nav.settings", &[]),
-                        self.active_tab == ActiveTab::Settings && !self.catalog_drawer_open,
-                        ui.available_width(),
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::SwitchTab(ActiveTab::Settings));
-                    }
-
-                    // 分组 4：重型插件独立页面入口（桌面端按需显示，移动端零插件面）
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    {
-                        let plugin_pages = self.plugin_host.available_pages();
-                        if !plugin_pages.is_empty() {
-                            ui.add_space(SPACE_5);
-                            top_bar::sidebar_group_label(
-                                ui,
-                                p,
-                                &translate(locale, "gui.nav.group.plugins", &[]),
-                            );
-                            for (pid, _pname, page) in plugin_pages {
-                                let selected = self.active_tab == ActiveTab::PluginPage
-                                    && !self.catalog_drawer_open
-                                    && self.plugin_host.active_page.as_ref()
-                                        == Some(&(pid.clone(), page.id.clone()));
-                                if top_bar::sidebar_nav(
+                    egui::ScrollArea::vertical()
+                        .id_salt("workbench_nav_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            // 分组 1：核心诊断（总览 / 服务矩阵 / 覆盖明细 / 链路体检 / 服务影响 / 处置中心）
+                            ui.add_space(if collapsed { SPACE_2 } else { SPACE_4 });
+                            if !collapsed {
+                                top_bar::sidebar_group_label(
                                     ui,
                                     p,
-                                    IconKind::Plugin,
-                                    &page.title,
-                                    selected,
+                                    &translate(locale, "gui.nav.group.core", &[]),
+                                );
+                            } else {
+                                ui.separator();
+                            }
+                            ui.spacing_mut().item_spacing.y = SPACE_1;
+                            for (tab, label_text, badge) in [
+                                (
+                                    ActiveTab::Overview,
+                                    translate(locale, "gui.nav.dashboard", &[]),
+                                    None,
+                                ),
+                                (
+                                    ActiveTab::Services,
+                                    ActiveTab::Services.label_localized(locale),
+                                    attention_badge,
+                                ),
+                                (
+                                    ActiveTab::Coverage,
+                                    ActiveTab::Coverage.label_localized(locale),
+                                    None,
+                                ),
+                                (
+                                    ActiveTab::Links,
+                                    translate(locale, "gui.nav.links", &[]),
+                                    None,
+                                ),
+                                (
+                                    ActiveTab::Impact,
+                                    translate(locale, "gui.nav.impact", &[]),
+                                    None,
+                                ),
+                                (
+                                    ActiveTab::Guard,
+                                    translate(locale, "gui.nav.guard_center", &[]),
+                                    None,
+                                ),
+                            ] {
+                                let selected = self.active_tab == tab && !self.catalog_drawer_open;
+                                let clicked = if collapsed {
+                                    ui.vertical_centered(|ui| {
+                                        top_bar::sidebar_nav_collapsed(
+                                            ui,
+                                            p,
+                                            tab_icon(tab),
+                                            &label_text,
+                                            selected,
+                                            badge,
+                                        )
+                                        .clicked()
+                                    })
+                                    .inner
+                                } else {
+                                    top_bar::sidebar_nav_with_badge(
+                                        ui,
+                                        p,
+                                        tab_icon(tab),
+                                        &label_text,
+                                        selected,
+                                        ui.available_width(),
+                                        badge,
+                                    )
+                                    .clicked()
+                                };
+                                if clicked {
+                                    actions.push(UiAction::SwitchTab(tab));
+                                }
+                            }
+
+                            // 分组 2：数据与扩展（自定义导入 / 运行历史 / Agent 与 CLI）
+                            ui.add_space(if collapsed { SPACE_2 } else { SPACE_4 });
+                            if !collapsed {
+                                top_bar::sidebar_group_label(
+                                    ui,
+                                    p,
+                                    &translate(locale, "gui.nav.group.data", &[]),
+                                );
+                            } else {
+                                ui.separator();
+                            }
+                            for (tab, label_key) in [
+                                (ActiveTab::Import, "gui.nav.import"),
+                                (ActiveTab::Timeline, "gui.nav.history"),
+                                (ActiveTab::Agent, "gui.nav.agent"),
+                            ] {
+                                let selected = self.active_tab == tab && !self.catalog_drawer_open;
+                                let lbl = translate(locale, label_key, &[]);
+                                let clicked = if collapsed {
+                                    ui.vertical_centered(|ui| {
+                                        top_bar::sidebar_nav_collapsed(
+                                            ui,
+                                            p,
+                                            tab_icon(tab),
+                                            &lbl,
+                                            selected,
+                                            None,
+                                        )
+                                        .clicked()
+                                    })
+                                    .inner
+                                } else {
+                                    top_bar::sidebar_nav(
+                                        ui,
+                                        p,
+                                        tab_icon(tab),
+                                        &lbl,
+                                        selected,
+                                        ui.available_width(),
+                                    )
+                                    .clicked()
+                                };
+                                if clicked {
+                                    actions.push(UiAction::SwitchTab(tab));
+                                }
+                            }
+
+                            // 分组 3：工具与偏好（目标目录 / 设置 / 开发参考）
+                            ui.add_space(if collapsed { SPACE_2 } else { SPACE_4 });
+                            if !collapsed {
+                                top_bar::sidebar_group_label(
+                                    ui,
+                                    p,
+                                    &translate(locale, "gui.nav.group.tools", &[]),
+                                );
+                            } else {
+                                ui.separator();
+                            }
+                            let cat_lbl = translate(locale, "gui.nav.catalog", &[]);
+                            let cat_clicked = if collapsed {
+                                ui.vertical_centered(|ui| {
+                                    top_bar::sidebar_nav_collapsed(
+                                        ui,
+                                        p,
+                                        IconKind::Catalog,
+                                        &cat_lbl,
+                                        self.catalog_drawer_open,
+                                        None,
+                                    )
+                                    .clicked()
+                                })
+                                .inner
+                            } else {
+                                top_bar::sidebar_nav(
+                                    ui,
+                                    p,
+                                    IconKind::Catalog,
+                                    &cat_lbl,
+                                    self.catalog_drawer_open,
                                     ui.available_width(),
                                 )
                                 .clicked()
-                                {
-                                    actions.push(UiAction::OpenPluginPage {
-                                        plugin_id: pid,
-                                        page_id: page.id,
-                                    });
+                            };
+                            if cat_clicked {
+                                actions.push(UiAction::ToggleCatalogDrawer);
+                            }
+
+                            for (tab, label_key) in [
+                                (ActiveTab::Settings, "gui.nav.settings"),
+                                (ActiveTab::Guide, "gui.nav.guide"),
+                            ] {
+                                let selected = self.active_tab == tab && !self.catalog_drawer_open;
+                                let lbl = translate(locale, label_key, &[]);
+                                let clicked = if collapsed {
+                                    ui.vertical_centered(|ui| {
+                                        top_bar::sidebar_nav_collapsed(
+                                            ui,
+                                            p,
+                                            tab_icon(tab),
+                                            &lbl,
+                                            selected,
+                                            None,
+                                        )
+                                        .clicked()
+                                    })
+                                    .inner
+                                } else {
+                                    top_bar::sidebar_nav(
+                                        ui,
+                                        p,
+                                        tab_icon(tab),
+                                        &lbl,
+                                        selected,
+                                        ui.available_width(),
+                                    )
+                                    .clicked()
+                                };
+                                if clicked {
+                                    actions.push(UiAction::SwitchTab(tab));
                                 }
                             }
-                        }
-                    }
 
-                    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing.y = SPACE_1;
-                        ui.horizontal(|ui| {
-                            ui.add_space(SPACE_2);
-                            let ver_lbl = format!("beta.3 · {}", parallaxe_core::BUILD_COMMIT);
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(ver_lbl)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(p.text_muted),
-                                    )
-                                    .fill(p.card_alt)
-                                    .stroke(egui::Stroke::new(0.8_f32, p.border_subtle))
-                                    .rounding(egui::Rounding::same(6.0)),
-                                )
-                                .clicked()
+                            // 分组 4：重型插件独立页面入口（桌面端按需显示，移动端零插件面）
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             {
-                                actions.push(UiAction::ToggleAboutModal);
+                                let plugin_pages = self.plugin_host.available_pages();
+                                if !plugin_pages.is_empty() {
+                                    ui.add_space(if collapsed { SPACE_2 } else { SPACE_4 });
+                                    if !collapsed {
+                                        top_bar::sidebar_group_label(
+                                            ui,
+                                            p,
+                                            &translate(locale, "gui.nav.group.plugins", &[]),
+                                        );
+                                    } else {
+                                        ui.separator();
+                                    }
+                                    for (pid, _pname, page) in plugin_pages {
+                                        let selected = self.active_tab == ActiveTab::PluginPage
+                                            && !self.catalog_drawer_open
+                                            && self.plugin_host.active_page.as_ref()
+                                                == Some(&(pid.clone(), page.id.clone()));
+                                        let clicked = if collapsed {
+                                            ui.vertical_centered(|ui| {
+                                                top_bar::sidebar_nav_collapsed(
+                                                    ui,
+                                                    p,
+                                                    IconKind::Plugin,
+                                                    &page.title,
+                                                    selected,
+                                                    None,
+                                                )
+                                                .clicked()
+                                            })
+                                            .inner
+                                        } else {
+                                            top_bar::sidebar_nav(
+                                                ui,
+                                                p,
+                                                IconKind::Plugin,
+                                                &page.title,
+                                                selected,
+                                                ui.available_width(),
+                                            )
+                                            .clicked()
+                                        };
+                                        if clicked {
+                                            actions.push(UiAction::OpenPluginPage {
+                                                plugin_id: pid,
+                                                page_id: page.id,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+
+                            ui.add_space(SPACE_4);
+                            if collapsed {
+                                ui.vertical_centered(|ui| {
+                                    let ver_tip = format!(
+                                        "{} · {}",
+                                        parallaxe_core::RELEASE_TAG,
+                                        parallaxe_core::BUILD_COMMIT
+                                    );
+                                    if top_bar::sidebar_nav_collapsed(
+                                        ui,
+                                        p,
+                                        IconKind::Info,
+                                        &ver_tip,
+                                        self.about_modal_open,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        actions.push(UiAction::ToggleAboutModal);
+                                    }
+                                });
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(SPACE_2);
+                                    ui.label(
+                                        RichText::new(translate(
+                                            locale,
+                                            "gui.nav.footer_badge",
+                                            &[],
+                                        ))
+                                        .size(FONT_META)
+                                        .color(p.text_muted),
+                                    );
+                                });
+                                ui.add_space(SPACE_1);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(SPACE_2);
+                                    let ver_lbl =
+                                        format!("beta.3 · {}", parallaxe_core::BUILD_COMMIT);
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(ver_lbl)
+                                                    .monospace()
+                                                    .size(10.5)
+                                                    .color(p.text_muted),
+                                            )
+                                            .fill(p.card_alt)
+                                            .stroke(egui::Stroke::new(0.8_f32, p.border_subtle))
+                                            .rounding(egui::Rounding::same(6.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::ToggleAboutModal);
+                                    }
+                                });
                             }
                         });
-                        ui.horizontal(|ui| {
-                            ui.add_space(SPACE_2);
-                            ui.label(
-                                RichText::new(translate(locale, "gui.nav.footer_badge", &[]))
-                                    .size(FONT_META)
-                                    .color(p.text_muted),
-                            );
-                        });
-                    });
                 });
             let rect = side_panel.response.rect;
             ctx.layer_painter(egui::LayerId::new(
@@ -3304,10 +3577,14 @@ impl ParallaxeGuiApp {
                         ActiveTab::Overview,
                         ActiveTab::Services,
                         ActiveTab::Coverage,
+                        ActiveTab::Links,
+                        ActiveTab::Impact,
                         ActiveTab::Guard,
                         ActiveTab::Timeline,
                         ActiveTab::Import,
+                        ActiveTab::Agent,
                         ActiveTab::Settings,
+                        ActiveTab::Guide,
                     ];
                     let matched_pages: Vec<ActiveTab> = all_pages
                         .into_iter()
@@ -3320,20 +3597,8 @@ impl ParallaxeGuiApp {
                                 || tab.label().to_ascii_lowercase().contains(&query)
                         })
                         .collect();
-                    let matched_targets: Vec<String> = self
-                        .registry
-                        .entries()
-                        .iter()
-                        .filter(|entry| {
-                            let id = entry.id();
-                            let name = service_matrix::service_name(id);
-                            query.is_empty()
-                                || id.to_ascii_lowercase().contains(&query)
-                                || name.to_ascii_lowercase().contains(&query)
-                        })
-                        .take(24)
-                        .map(|e| e.id().to_string())
-                        .collect();
+                    // N15：Finder 补 URL / 域名 / 分组匹配（Registry 已有元数据，零网络），上限提到 40
+                    let matched_targets = match_finder_targets(&self.registry, &query);
 
                     let total_hits = matched_pages.len() + matched_targets.len();
                     if total_hits > 0 {
@@ -3352,7 +3617,7 @@ impl ParallaxeGuiApp {
                                 ));
                                 actions.push(UiAction::CloseFinder);
                             } else {
-                                let tid = matched_targets
+                                let (tid, _) = matched_targets
                                     [self.finder_selected_idx - matched_pages.len()]
                                 .clone();
                                 actions.push(UiAction::SelectTarget(tid));
@@ -3415,7 +3680,7 @@ impl ParallaxeGuiApp {
                                     .color(p.text_muted),
                                 );
                                 ui.add_space(SPACE_1);
-                                for (t_idx, tid) in matched_targets.iter().enumerate() {
+                                for (t_idx, (tid, host)) in matched_targets.iter().enumerate() {
                                     let picked =
                                         self.finder_selected_idx == matched_pages.len() + t_idx;
                                     let lbl = service_matrix::service_name(tid);
@@ -3424,7 +3689,23 @@ impl ParallaxeGuiApp {
                                             crate::brand_icons::paint_service_brand_icon(
                                                 ui, tid, 18.0, p,
                                             );
-                                            ui.selectable_label(picked, lbl).clicked()
+                                            let hit = ui.selectable_label(picked, lbl).clicked();
+                                            if !host.is_empty() {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(host)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(p.text_muted),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                            hit
                                         })
                                         .inner;
                                     if clicked {
@@ -3446,6 +3727,17 @@ impl ParallaxeGuiApp {
             if !self.finder_open {
                 self.finder_query.clear();
             }
+        }
+        // N13：目录详情只读弹窗（Registry 已有字段，零发包、不改判定）
+        if let Some(detail_tid) = self.catalog_detail_target_id.clone() {
+            target_tree::render_catalog_detail_modal(
+                ctx,
+                &self.registry,
+                &detail_tid,
+                effective_theme,
+                locale,
+                &mut actions,
+            );
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         settings_plugins::render_notices_modals(ctx, &mut self.plugin_host, p, locale);
@@ -3481,10 +3773,14 @@ impl ParallaxeGuiApp {
             ActiveTab::Overview => "gui.page.overview",
             ActiveTab::Services => "gui.page.services",
             ActiveTab::Coverage => "gui.page.coverage",
+            ActiveTab::Links => "gui.page.links",
+            ActiveTab::Impact => "gui.page.impact",
             ActiveTab::Guard => "gui.page.guard",
             ActiveTab::Timeline => "gui.page.timeline",
             ActiveTab::Import => "gui.page.import",
+            ActiveTab::Agent => "gui.page.agent",
             ActiveTab::Settings => "gui.page.settings",
+            ActiveTab::Guide => "gui.page.guide",
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             ActiveTab::PluginPage => "gui.page.plugin_page",
         };
@@ -4102,6 +4398,39 @@ impl ParallaxeGuiApp {
                 &mut self.coverage_view,
                 actions,
             ),
+            ActiveTab::Links => {
+                let routing_lbl = match self.proxy_mode {
+                    parallaxe_core::ProxyMode::Auto => "Auto",
+                    parallaxe_core::ProxyMode::None => "Direct",
+                    parallaxe_core::ProxyMode::Http => "HTTP Proxy",
+                    parallaxe_core::ProxyMode::Socks => "SOCKS",
+                    parallaxe_core::ProxyMode::Pac => "PAC",
+                };
+                link_panel::render(
+                    ui,
+                    &self.registry,
+                    &self.state,
+                    self.resolved_link_report.as_ref(),
+                    self.show_ip,
+                    self.ipv4_only,
+                    routing_lbl,
+                    effective_theme,
+                    spec.tier,
+                    &mut self.link_view,
+                    self.show_technical_details,
+                    actions,
+                );
+            }
+            ActiveTab::Impact => impact_panel::render(
+                ui,
+                &self.registry,
+                &self.state,
+                effective_theme,
+                spec.tier,
+                &mut self.impact_view,
+                self.show_technical_details,
+                actions,
+            ),
             ActiveTab::Guard => {
                 if let Some(draft) = self.draft.as_mut() {
                     let run = self.state.active_run();
@@ -4128,6 +4457,7 @@ impl ParallaxeGuiApp {
                 ui,
                 &self.state,
                 effective_theme,
+                &mut self.timeline_compare,
                 &mut self.export_format,
                 &mut self.export_path_input,
                 self.export_preview.as_ref().map(|(f, t)| (*f, t.as_str())),
@@ -4145,7 +4475,34 @@ impl ParallaxeGuiApp {
                 self.show_technical_details,
                 actions,
             ),
+            ActiveTab::Agent => {
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let bridge_dir = self.ai_bridge.paths().root().display().to_string();
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                let bridge_view = Some(ai_debug_panel::AiBridgeView {
+                    imported_targets: self.registry.user_targets().len(),
+                    distribution_mode: self.registry.distribution_mode(),
+                    bridge_dir: Some(&bridge_dir),
+                    last_error: self.ai_bridge.last_error.as_deref(),
+                });
+                #[cfg(any(target_os = "android", target_os = "ios"))]
+                let bridge_view: Option<ai_debug_panel::AiBridgeView<'_>> = None;
+                agent_panel::render(
+                    ui,
+                    &self.registry,
+                    &self.state,
+                    &self.ai_debug,
+                    bridge_view,
+                    effective_theme,
+                    &mut self.agent_view,
+                    self.show_technical_details,
+                    actions,
+                );
+            }
             ActiveTab::Settings => self.settings(ui, p, spec.tier, actions),
+            ActiveTab::Guide => {
+                guide_panel::render(ui, &self.registry, effective_theme, locale, actions)
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             ActiveTab::PluginPage => settings_plugins::render_active_plugin_page(
                 ui,
@@ -5224,15 +5581,48 @@ fn proxy_path_text(locale: Locale, label: &str) -> String {
     translate(locale, key, &[])
 }
 
+/// N15：Finder 目标匹配逻辑（搜 ID / 服务名 / URL / 域名 / 分组 / 族 / 用户分组，上限 40，零网络）。
+pub fn match_finder_targets(registry: &Registry, query: &str) -> Vec<(String, String)> {
+    let q = query.trim().to_ascii_lowercase();
+    registry
+        .entries()
+        .iter()
+        .filter(|entry| {
+            if q.is_empty() {
+                return true;
+            }
+            let id = entry.id();
+            let name = service_matrix::service_name(id);
+            let host = entry.host();
+            let fam_lbl = crate::theme::family_label(&entry.raw.family);
+            let user_grp = registry.user_group_of(id);
+            id.to_ascii_lowercase().contains(&q)
+                || name.to_ascii_lowercase().contains(&q)
+                || entry.raw.url.to_ascii_lowercase().contains(&q)
+                || host.to_ascii_lowercase().contains(&q)
+                || entry.raw.group.to_ascii_lowercase().contains(&q)
+                || entry.raw.family.to_ascii_lowercase().contains(&q)
+                || fam_lbl.to_ascii_lowercase().contains(&q)
+                || user_grp.is_some_and(|g| g.to_ascii_lowercase().contains(&q))
+        })
+        .take(40)
+        .map(|e| (e.id().to_string(), e.host()))
+        .collect()
+}
+
 fn tab_icon(tab: ActiveTab) -> IconKind {
     match tab {
         ActiveTab::Overview => IconKind::Overview,
         ActiveTab::Services => IconKind::Services,
         ActiveTab::Coverage => IconKind::Coverage,
+        ActiveTab::Links => IconKind::Link,
+        ActiveTab::Impact => IconKind::Layers,
         ActiveTab::Guard => IconKind::Guard,
         ActiveTab::Timeline => IconKind::Timeline,
         ActiveTab::Import => IconKind::Globe,
+        ActiveTab::Agent => IconKind::Terminal,
         ActiveTab::Settings => IconKind::Settings,
+        ActiveTab::Guide => IconKind::Book,
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         ActiveTab::PluginPage => IconKind::Plugin,
     }

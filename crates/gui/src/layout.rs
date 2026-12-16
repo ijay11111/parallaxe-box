@@ -202,17 +202,21 @@ impl LayoutSpec {
     }
 }
 
-/// 桌面 normal 主工作区 Tab（6 个功能视图，含自定义导入）。
+/// 桌面 normal 主工作区 Tab（含链路体检、服务影响、Agent 与 CLI、开发参考独立页）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveTab {
     #[default]
     Overview,
     Services,
     Coverage,
+    Links,
+    Impact,
     Guard,
     Timeline,
     Import,
+    Agent,
     Settings,
+    Guide,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     PluginPage,
 }
@@ -223,10 +227,14 @@ impl ActiveTab {
             ActiveTab::Overview => "总览",
             ActiveTab::Services => "服务矩阵",
             ActiveTab::Coverage => "覆盖明细",
+            ActiveTab::Links => "链路体检",
+            ActiveTab::Impact => "服务影响",
             ActiveTab::Guard => "处置方案",
             ActiveTab::Timeline => "时间线",
             ActiveTab::Import => "自定义导入",
+            ActiveTab::Agent => "Agent 与 CLI",
             ActiveTab::Settings => "设置",
+            ActiveTab::Guide => "开发参考",
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             ActiveTab::PluginPage => "扩展页面",
         }
@@ -237,20 +245,26 @@ impl ActiveTab {
             ActiveTab::Overview => "gui.tab.overview",
             ActiveTab::Services => "gui.tab.services",
             ActiveTab::Coverage => "gui.tab.coverage",
+            ActiveTab::Links => "gui.tab.links",
+            ActiveTab::Impact => "gui.tab.impact",
             ActiveTab::Guard => "gui.tab.guard",
             ActiveTab::Timeline => "gui.tab.timeline",
             ActiveTab::Import => "gui.tab.import",
+            ActiveTab::Agent => "gui.tab.agent",
             ActiveTab::Settings => "gui.tab.settings",
+            ActiveTab::Guide => "gui.tab.guide",
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             ActiveTab::PluginPage => "gui.tab.plugin_page",
         };
         translate(locale, key, &[])
     }
 
-    pub const ALL: [ActiveTab; 6] = [
+    pub const ALL: [ActiveTab; 8] = [
         ActiveTab::Overview,
         ActiveTab::Services,
         ActiveTab::Coverage,
+        ActiveTab::Links,
+        ActiveTab::Impact,
         ActiveTab::Guard,
         ActiveTab::Timeline,
         ActiveTab::Import,

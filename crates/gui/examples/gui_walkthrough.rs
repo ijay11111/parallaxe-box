@@ -425,6 +425,45 @@ fn main() -> eframe::Result {
                 "等：【运行前确认】一次性在线检测授权",
             ];
         }
+        "rework-hero-desktop" => {
+            steps = vec!["等：已覆盖"];
+        }
+        "rework-hero-desktop-light" => {
+            steps = vec!["等：已覆盖"];
+        }
+        "rework-hero-mobile-en" => {
+            steps = vec!["等：Start a network check"];
+        }
+        "rework-impact" => {
+            steps = vec!["等：受此影响"];
+        }
+        "rework-links-dns" => {
+            steps = vec!["等：本地解析"];
+        }
+        "rework-agent" => {
+            steps = vec!["等：READY_CONFIRMED"];
+        }
+        "rework-guide" => {
+            steps = vec!["等：服务矩阵 / 9 态完整列举…"];
+        }
+        "rework-history-compare" => {
+            steps = vec!["等：并排对比两轮"];
+        }
+        "rework-coverage-kpi" => {
+            steps = vec!["等：已覆盖 / 选中"];
+        }
+        "rework-sort-services" => {
+            steps = vec!["等：按名称"];
+        }
+        "rework-sidebar-collapsed" => {
+            steps = vec!["等：已覆盖"];
+        }
+        "rework-catalog-detail" => {
+            steps = vec!["等：support.google.com"];
+        }
+        "rework-finder-domain" => {
+            steps = vec!["等：Google Books"];
+        }
         "menus" => steps.extend([
             "设置",
             "六类契约演示",
@@ -672,6 +711,108 @@ https://media-b.example.com/trace | rule.trace,rule.http | media-b | 媒体出�
                 app.plugin_host_mut().stage_directory(&sample_dir);
                 app.approve_staged_plugin()
                     .expect("approve heavy sample plugin for walkthrough");
+            } else if view_name.starts_with("rework-") {
+                let seed_two = |app: &mut ParallaxeGuiApp, reg: &Registry| {
+                    let t1 = time::macros::datetime!(2026-12-16 12:00 UTC);
+                    let t2 = time::macros::datetime!(2026-12-16 12:05 UTC);
+                    let out1 = parallaxe_core::runtime::replay_fixture(
+                        reg,
+                        "product-restricted",
+                        "run-walk-01",
+                        t1,
+                    )
+                    .unwrap();
+                    for ev in &out1.events {
+                        app.apply_event(ev);
+                    }
+                    let out2 = parallaxe_core::runtime::replay_fixture(
+                        reg,
+                        "gemini-positive",
+                        "run-walk-02",
+                        t2,
+                    )
+                    .unwrap();
+                    for ev in &out2.events {
+                        app.apply_event(ev);
+                    }
+                };
+                match view_name.as_str() {
+                    "rework-hero-desktop" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Overview);
+                    }
+                    "rework-hero-desktop-light" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Light);
+                        app.navigate_to(ActiveTab::Overview);
+                    }
+                    "rework-hero-mobile-en" => {
+                        app.set_locale(parallaxe_core::Locale::EnUs);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Overview);
+                    }
+                    "rework-impact" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Impact);
+                        app.set_impact_model_target_for_test(Some("google.gemini".to_string()));
+                    }
+                    "rework-links-dns" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Links);
+                        app.set_link_dns_sim_expanded_for_test(true);
+                    }
+                    "rework-agent" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Agent);
+                    }
+                    "rework-guide" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Guide);
+                    }
+                    "rework-history-compare" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Timeline);
+                        app.set_timeline_compare_expanded_for_test(true);
+                    }
+                    "rework-coverage-kpi" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Coverage);
+                    }
+                    "rework-sort-services" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Services);
+                        app.set_sort_order_for_test(
+                            parallaxe_gui::state::ServiceSortOrder::NameOrder,
+                        );
+                    }
+                    "rework-sidebar-collapsed" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.set_sidebar_collapsed_for_test(true);
+                        app.navigate_to(ActiveTab::Overview);
+                    }
+                    "rework-catalog-detail" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Overview);
+                        app.open_catalog_detail_for_test(Some("google.books".to_string()));
+                    }
+                    "rework-finder-domain" => {
+                        seed_two(&mut app, &reg);
+                        app.set_view_modes(DensityMode::Normal, ThemeMode::Dark);
+                        app.navigate_to(ActiveTab::Overview);
+                        app.open_finder_with_query_for_test("support.google.com");
+                    }
+                    _ => {}
+                }
             } else if view_name == "mobile-guard-export-en" {
                 app.set_locale(parallaxe_core::Locale::EnUs);
                 app.navigate_to(parallaxe_gui::layout::ActiveTab::Guard);

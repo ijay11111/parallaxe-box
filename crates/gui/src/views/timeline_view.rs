@@ -1,18 +1,31 @@
 //! 事件时间线、本地运行历史（重测不覆盖）与同源核心导出器。
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use egui::{Margin, RichText, Rounding, ScrollArea, Stroke, Ui};
+use egui::{vec2, Margin, RichText, Rounding, ScrollArea, Stroke, Ui};
 use parallaxe_core::contracts::EventName;
 use parallaxe_core::i18n::{translate, Locale};
 
+use crate::brand_icons::paint_service_brand_icon;
 use crate::commands::ExportFormat;
-use crate::state::AppState;
+use crate::icons::{icon, IconKind};
+use crate::state::{AppState, RunView};
 use crate::theme::{
-    btn_outlined, btn_tonal, card_frame, render_pill, subtle_well_frame, Palette, ThemeMode,
-    FONT_BODY, FONT_META, FONT_TITLE, RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
+    btn_outlined, btn_tonal, card_frame, render_admonition, render_pill, render_state_badge,
+    spaced_columns, subtle_well_frame, Palette, ThemeMode, FONT_BODY, FONT_META, FONT_TITLE,
+    RADIUS_MD, SPACE_1, SPACE_2, SPACE_3, SPACE_4,
 };
-use crate::views::UiAction;
+use crate::views::{service_matrix::service_name, UiAction};
+
+/// N8：历史页「并排对比两轮」只读视图状态（不改变任何核心结果）。
+#[derive(Debug, Default)]
+pub struct TimelineCompareState {
+    pub baseline_run_id: Option<String>,
+    pub compare_run_id: Option<String>,
+    pub expanded: bool,
+    pub only_differences: bool,
+}
 
 fn human_event_name(event: EventName, locale: Locale) -> &'static str {
     if locale == Locale::EnUs {
@@ -107,12 +120,13 @@ pub fn sync_export_path_extension(path: &mut String, fmt: ExportFormat) {
     *path = updated.to_string_lossy().to_string();
 }
 
-/// 渲染事件时间线、历史运行切换与报告导出区。
+/// 渲染事件时间线、历史运行切换、两轮并排对比（N8）与报告导出区。
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
     state: &AppState,
     theme: ThemeMode,
+    compare: &mut TimelineCompareState,
     export_format: &mut ExportFormat,
     export_path_input: &mut String,
     export_preview: Option<(ExportFormat, &str)>,
@@ -182,6 +196,10 @@ pub fn render(
                 }
             });
         });
+        ui.add_space(SPACE_4);
+
+        // 1b. N8：并排对比两轮（只读对比已有 Report/Event 字段，不做多数投票、不改结果）
+        render_run_compare_card(ui, state, theme, p, locale, compare, show_tech);
         ui.add_space(SPACE_4);
     }
 
@@ -526,5 +544,415 @@ pub fn render(
                             });
                     });
             });
+    });
+}
+
+fn run_display_label(state: &AppState, run_id: &str, locale: Locale) -> String {
+    let ord = state.run_ordinal(run_id).unwrap_or(1);
+    let kind = state.runs.get(run_id).map_or("", |r| {
+        if r.is_fixture {
+            if locale == Locale::EnUs {
+                "Fixture"
+            } else {
+                "离线示例"
+            }
+        } else if r.imported {
+            if locale == Locale::EnUs {
+                "Imported"
+            } else {
+                "导入报告"
+            }
+        } else if locale == Locale::EnUs {
+            "Local"
+        } else {
+            "本机检测"
+        }
+    });
+    translate(
+        locale,
+        "gui.run_picker.label",
+        &[&format!("{ord:02}"), kind],
+    )
+}
+
+/// N8：历史页「并排对比两轮」卡片（纯只读对比，不做多数投票、不改核心判定）。
+fn render_run_compare_card(
+    ui: &mut Ui,
+    state: &AppState,
+    theme: ThemeMode,
+    p: Palette,
+    locale: Locale,
+    compare: &mut TimelineCompareState,
+    show_tech: bool,
+) {
+    card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+            icon(ui, IconKind::Layers, 15.0, p.accent);
+            ui.label(
+                RichText::new(translate(locale, "gui.history.compare.title", &[]))
+                    .strong()
+                    .size(FONT_TITLE)
+                    .color(p.text_primary),
+            );
+            render_pill(
+                ui,
+                if locale == Locale::EnUs { "Read-only diff" } else { "只读对比 · 零判定" },
+                p.info_fg,
+                p.info_bg,
+                p.info_fg,
+            );
+        });
+
+        ui.add_space(SPACE_2);
+
+        if state.run_order.len() < 2 {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(translate(locale, "gui.history.compare.need_two", &[]))
+                        .size(FONT_META)
+                        .color(p.text_secondary),
+                )
+                .wrap(),
+            );
+            return;
+        }
+
+        // 默认选中最近两轮（基准 = 倒数第二轮，比较 = 最新一轮）
+        let default_base = state.run_order[state.run_order.len() - 2].clone();
+        let default_next = state.run_order[state.run_order.len() - 1].clone();
+        if compare
+            .baseline_run_id
+            .as_deref()
+            .is_none_or(|id| !state.runs.contains_key(id))
+        {
+            compare.baseline_run_id = Some(default_base);
+        }
+        if compare
+            .compare_run_id
+            .as_deref()
+            .is_none_or(|id| !state.runs.contains_key(id))
+        {
+            compare.compare_run_id = Some(default_next);
+        }
+
+        let base_id = compare.baseline_run_id.clone().unwrap_or_default();
+        let next_id = compare.compare_run_id.clone().unwrap_or_default();
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_2);
+            ui.label(
+                RichText::new(translate(locale, "gui.history.compare.baseline", &[]))
+                    .size(FONT_META)
+                    .color(p.text_secondary),
+            );
+            egui::ComboBox::from_id_salt("history_compare_base")
+                .selected_text(run_display_label(state, &base_id, locale))
+                .width(176.0)
+                .show_ui(ui, |ui| {
+                    for rid in state.run_order.iter().rev() {
+                        let lbl = run_display_label(state, rid, locale);
+                        if ui.selectable_label(rid == &base_id, lbl).clicked() {
+                            compare.baseline_run_id = Some(rid.clone());
+                        }
+                    }
+                });
+
+            ui.label(
+                RichText::new(translate(locale, "gui.history.compare.target", &[]))
+                    .size(FONT_META)
+                    .color(p.text_secondary),
+            );
+            egui::ComboBox::from_id_salt("history_compare_next")
+                .selected_text(run_display_label(state, &next_id, locale))
+                .width(176.0)
+                .show_ui(ui, |ui| {
+                    for rid in state.run_order.iter().rev() {
+                        let lbl = run_display_label(state, rid, locale);
+                        if ui.selectable_label(rid == &next_id, lbl).clicked() {
+                            compare.compare_run_id = Some(rid.clone());
+                        }
+                    }
+                });
+
+            if btn_tonal(
+                ui,
+                p,
+                &translate(locale, "gui.history.compare.btn", &[]),
+                true,
+            )
+            .clicked()
+            {
+                compare.expanded = !compare.expanded;
+            }
+            if compare.expanded {
+                ui.checkbox(
+                    &mut compare.only_differences,
+                    RichText::new(translate(locale, "gui.history.compare.only_diff", &[]))
+                        .size(FONT_META)
+                        .color(p.text_secondary),
+                );
+            }
+        });
+
+        if !compare.expanded {
+            return;
+        }
+
+        ui.add_space(SPACE_3);
+
+        if base_id == next_id {
+            ui.label(
+                RichText::new(translate(locale, "gui.history.compare.same_run", &[]))
+                    .size(FONT_META)
+                    .color(p.warning_fg),
+            );
+            return;
+        }
+
+        let (Some(base_run), Some(next_run)) =
+            (state.runs.get(&base_id), state.runs.get(&next_id))
+        else {
+            return;
+        };
+
+        // 路径变化提示
+        let base_path = base_run
+            .preflight_path
+            .as_ref()
+            .map(|p| (p.path_id.as_str(), p.proxy_mode.as_str()));
+        let next_path = next_run
+            .preflight_path
+            .as_ref()
+            .map(|p| (p.path_id.as_str(), p.proxy_mode.as_str()));
+        let path_diff = base_path != next_path;
+        render_admonition(
+            ui,
+            if path_diff { p.warning_bg } else { p.info_bg },
+            if path_diff { p.warning_fg } else { p.info_fg },
+            |ui| {
+                let msg = if path_diff {
+                    if locale == Locale::EnUs {
+                        "Path configuration differs between the two runs. Inspect provenance for each item."
+                    } else {
+                        "两轮路径设置存在变化，对比时请核对逐项观测来源。"
+                    }
+                } else if locale == Locale::EnUs {
+                    "Both runs share the same path configuration. Showing read-only counts and status diffs."
+                } else {
+                    "两轮路径设置一致；以下为新测/保留历史/跳过计数与状态差异的只读对照。"
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(msg).size(FONT_META).color(p.text_primary))
+                        .wrap(),
+                );
+            },
+        );
+
+        ui.add_space(SPACE_3);
+
+        // 并排汇总对比两列（基准 vs 比较：新测 / 沿用 / 跳过 / 覆盖）
+        let draw_summary = |ui: &mut Ui, label: &str, run: &RunView| {
+            let fresh = run.current_run_results().len();
+            let inherited = run.inherited_count();
+            let skipped = run.effective_skipped().len();
+            let covered = run
+                .coverage
+                .as_ref()
+                .map(|c| format!("{} / {}", c.covered.len(), c.selected_count))
+                .unwrap_or_else(|| format!("{} / {}", run.ordered_results().len(), run.selected_ids.len()));
+            subtle_well_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(label)
+                        .strong()
+                        .size(FONT_BODY)
+                        .color(p.text_primary),
+                );
+                ui.add_space(SPACE_1);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                    render_pill(
+                        ui,
+                        &format!(
+                            "{} {fresh}",
+                            if locale == Locale::EnUs { "Fresh" } else { "新测" }
+                        ),
+                        p.ok_fg,
+                        p.ok_bg,
+                        p.ok_fg,
+                    );
+                    render_pill(
+                        ui,
+                        &format!(
+                            "{} {inherited}",
+                            if locale == Locale::EnUs { "Inherited" } else { "保留历史" }
+                        ),
+                        p.info_fg,
+                        p.info_bg,
+                        p.info_fg,
+                    );
+                    render_pill(
+                        ui,
+                        &format!(
+                            "{} {skipped}",
+                            if locale == Locale::EnUs { "Skipped" } else { "跳过" }
+                        ),
+                        if skipped > 0 { p.warning_fg } else { p.text_secondary },
+                        if skipped > 0 { p.warning_bg } else { p.card },
+                        if skipped > 0 { p.warning_fg } else { p.border },
+                    );
+                    render_pill(
+                        ui,
+                        &format!(
+                            "{} {covered}",
+                            if locale == Locale::EnUs { "Covered" } else { "覆盖" }
+                        ),
+                        p.accent,
+                        p.accent_soft,
+                        p.accent,
+                    );
+                });
+            });
+        };
+
+        let base_title = format!(
+            "{} · {}",
+            translate(locale, "gui.history.compare.baseline", &[]),
+            run_display_label(state, &base_id, locale)
+        );
+        let next_title = format!(
+            "{} · {}",
+            translate(locale, "gui.history.compare.target", &[]),
+            run_display_label(state, &next_id, locale)
+        );
+
+        if ui.available_width() >= 760.0 {
+            spaced_columns(ui, 2, SPACE_3, |col_ui, idx| {
+                if idx == 0 {
+                    draw_summary(col_ui, &base_title, base_run);
+                } else {
+                    draw_summary(col_ui, &next_title, next_run);
+                }
+            });
+        } else {
+            draw_summary(ui, &base_title, base_run);
+            ui.add_space(SPACE_2);
+            draw_summary(ui, &next_title, next_run);
+        }
+
+        ui.add_space(SPACE_3);
+
+        // 逐目标并排差异表（保留全部目标并集，按 ID 稳定排序）
+        let mut all_ids: BTreeSet<String> = BTreeSet::new();
+        for rec in base_run.ordered_results() {
+            all_ids.insert(rec.target.clone());
+        }
+        for rec in next_run.ordered_results() {
+            all_ids.insert(rec.target.clone());
+        }
+        for id in &base_run.selected_ids {
+            all_ids.insert(id.clone());
+        }
+        for id in &next_run.selected_ids {
+            all_ids.insert(id.clone());
+        }
+
+        let mut shown = 0usize;
+        for tid in &all_ids {
+            let a = base_run.result_for(tid).or_else(|| base_run.historical_result_for(tid));
+            let b = next_run.result_for(tid).or_else(|| next_run.historical_result_for(tid));
+            let a_src = base_run.source_run_id_for(tid);
+            let b_src = next_run.source_run_id_for(tid);
+            let a_country = a.and_then(|r| r.service_observed.observed_country.as_deref());
+            let b_country = b.and_then(|r| r.service_observed.observed_country.as_deref());
+            let diff_kind = match (a, b) {
+                (None, Some(_)) => Some((
+                    if locale == Locale::EnUs { "Added" } else { "新增观测" },
+                    p.info_fg,
+                    p.info_bg,
+                )),
+                (Some(_), None) => Some((
+                    if locale == Locale::EnUs { "Missing" } else { "比较轮缺失" },
+                    p.warning_fg,
+                    p.warning_bg,
+                )),
+                (Some(ra), Some(rb)) if ra.state != rb.state => Some((
+                    if locale == Locale::EnUs { "State changed" } else { "状态变化" },
+                    p.danger_fg,
+                    p.danger_bg,
+                )),
+                (Some(_), Some(_)) if a_country != b_country => Some((
+                    if locale == Locale::EnUs { "Region changed" } else { "地区变化" },
+                    p.warning_fg,
+                    p.warning_bg,
+                )),
+                (Some(_), Some(_)) if a_src != b_src => Some((
+                    if locale == Locale::EnUs { "Updated run" } else { "来源更新" },
+                    p.info_fg,
+                    p.info_bg,
+                )),
+                _ => None,
+            };
+            if compare.only_differences && diff_kind.is_none() {
+                continue;
+            }
+            if shown >= 80 {
+                break;
+            }
+            shown += 1;
+            subtle_well_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(SPACE_2, SPACE_1);
+                    paint_service_brand_icon(ui, tid, 18.0, p);
+                    ui.label(
+                        RichText::new(service_name(tid))
+                            .strong()
+                            .size(FONT_BODY)
+                            .color(p.text_primary),
+                    );
+                    if let Some((tag, fg, bg)) = diff_kind {
+                        render_pill(ui, tag, fg, bg, fg);
+                    } else {
+                        render_pill(
+                            ui,
+                            if locale == Locale::EnUs { "Same" } else { "一致" },
+                            p.text_muted,
+                            p.card,
+                            p.border_subtle,
+                        );
+                    }
+                    ui.label(RichText::new("|").color(p.border));
+                    if let Some(ra) = a {
+                        render_state_badge(ui, ra.state, theme, locale, show_tech);
+                        if let Some(cc) = a_country {
+                            render_pill(ui, cc, p.text_primary, p.card, p.border);
+                        }
+                    } else {
+                        ui.label(RichText::new("—").color(p.text_muted));
+                    }
+                    ui.label(RichText::new("→").color(p.text_muted));
+                    if let Some(rb) = b {
+                        render_state_badge(ui, rb.state, theme, locale, show_tech);
+                        if let Some(cc) = b_country {
+                            render_pill(ui, cc, p.text_primary, p.card, p.border);
+                        }
+                    } else {
+                        ui.label(RichText::new("—").color(p.text_muted));
+                    }
+                });
+            });
+            ui.add_space(SPACE_1);
+        }
+
+        if shown == 0 {
+            ui.label(
+                RichText::new(translate(locale, "gui.history.compare.no_diff", &[]))
+                    .size(FONT_META)
+                    .color(p.text_muted),
+            );
+        }
     });
 }

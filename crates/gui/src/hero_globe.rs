@@ -22,6 +22,7 @@ pub struct HeroColors {
     pub slash: Color32,
     pub divider: Color32,
     pub disclaimer: Color32,
+    pub disclaimer_bg: Color32,
     pub primary_bg: Color32,
     pub primary_hover: Color32,
     pub primary_border: Color32,
@@ -44,7 +45,9 @@ pub const HERO_COLORS: HeroColors = HeroColors {
     status_icon: Color32::from_rgb(112, 239, 223),
     slash: Color32::from_rgb(145, 174, 229),
     divider: Color32::from_rgba_premultiplied(74, 85, 108, 110),
-    disclaimer: Color32::from_rgba_premultiplied(140, 158, 188, 195),
+    disclaimer: Color32::from_rgb(206, 222, 248),
+    // 深海半透明底条（rgba(8, 18, 44, 0.72) -> 预乘）保证窄屏免责声明始终达 WCAG AA+
+    disclaimer_bg: Color32::from_rgba_premultiplied(6, 13, 32, 184),
     primary_bg: Color32::from_rgb(50, 111, 249),
     primary_hover: Color32::from_rgb(84, 135, 255),
     primary_border: Color32::from_rgb(116, 160, 255),
@@ -234,8 +237,8 @@ fn build_geometry() -> GlobeGeometry {
             bit += 1;
             let lon = (j as f32 + 0.5 * ((i % 2) as f32)) * 360.0 / (n as f32) - 180.0;
             let (x, y, z) = project(lat, lon);
-            // 仅保留可见半球与合理垂向范围，同时做微弱抖动保持自然质感
-            if z <= 0.02 || y > CANVAS_H + 40.0 {
+            // 仅保留可见半球（不裁切南半球，确保桌面端呈现完整球体大陆轮廓）
+            if z <= 0.02 {
                 continue;
             }
             let light = 0.48 + rng() * 0.44;
@@ -333,12 +336,43 @@ pub fn paint_hero_sky_and_globe(ui: &Ui, rect: Rect, animate: bool, rounding: f3
         painter.rect_filled(seg, seg_round, col);
     }
 
-    // 2) 电光蓝柔和径向大气辉光（居中偏右 72%, 78%，20 层细渐变消除色带）
-    let glow_center = pos2(
-        rect.left() + rect.width() * 0.72,
-        rect.top() + rect.height() * 0.78,
-    );
-    let max_glow_r = rect.width().max(rect.height()) * 0.44;
+    // 2) 电光蓝柔和径向大气辉光 + 3) 地球几何锚点（N1 窄屏居右留白 + N2 桌面完整球体无裁切）
+    let is_narrow = rect.width() < 640.0;
+    const HALO_EXTRA: f32 = 46.0;
+    let (g_center, scale) = if is_narrow {
+        // N1 窄屏（<640px）：球体缩小并偏右停靠，避免主体压住左侧标题与说明
+        let g_radius = (rect.height() * 0.34).min(rect.width() * 0.25).max(34.0);
+        let sc = g_radius / GLOBE_R;
+        let cx = rect.right() - (rect.width() * 0.17).clamp(36.0, 88.0);
+        let cy = rect.center().y - rect.height() * 0.05;
+        (pos2(cx, cy), sc)
+    } else {
+        // N2 桌面宽屏：完整球体（含大气外环）严格落在 card_rect 内，且不与左侧文案区重叠
+        let max_outer_r = ((rect.height() - 12.0) * 0.5)
+            .min(rect.width() * 0.19)
+            .max(36.0);
+        let sc = max_outer_r / (GLOBE_R + HALO_EXTRA);
+        let min_cx = rect.left() + rect.width() * 0.66 + max_outer_r * 0.35;
+        let max_cx = rect.right() - max_outer_r - (rect.width() * 0.035).clamp(16.0, 44.0);
+        let ideal_cx = rect.left() + rect.width() * 0.78;
+        let cx = if min_cx <= max_cx {
+            ideal_cx.clamp(min_cx, max_cx)
+        } else {
+            max_cx.max(rect.center().x + max_outer_r * 0.5)
+        };
+        (pos2(cx, rect.center().y), sc)
+    };
+    let map_pt = |x: f32, y: f32| -> Pos2 {
+        pos2(
+            g_center.x + (x - GLOBE_CX) * scale,
+            g_center.y + (y - GLOBE_CY) * scale,
+        )
+    };
+    let g_radius = GLOBE_R * scale;
+
+    // 电光蓝柔和径向大气辉光（以地球圆心略偏右下发散，20 层细渐变消除色带）
+    let glow_center = g_center + vec2(g_radius * 0.08, g_radius * 0.12);
+    let max_glow_r = (g_radius * 2.2).min(rect.width() * 0.42);
     for layer in (1..=20).rev() {
         let frac = layer as f32 / 20.0;
         let alpha = ((1.0 - frac * 0.88).powf(1.9) * 18.0) as u8;
@@ -351,27 +385,24 @@ pub fn paint_hero_sky_and_globe(ui: &Ui, rect: Rect, animate: bool, rounding: f3
         }
     }
 
-    // 3) 地球画布映射区（占英雄卡右侧 ≥45%~62%，窄屏优雅缩入右侧）
-    let art_w = if rect.width() >= 760.0 {
-        (rect.width() * 0.62).clamp(420.0, 760.0)
-    } else if rect.width() >= 480.0 {
-        rect.width() * 0.58
-    } else {
-        rect.width() * 0.88
-    };
-    let scale = (art_w / CANVAS_W).min((rect.height() * 1.18) / CANVAS_H);
-    let draw_w = CANVAS_W * scale;
-    let draw_h = CANVAS_H * scale;
-    let origin_x = rect.right() - draw_w + draw_w * 0.03;
-    let origin_y = rect.center().y - draw_h * 0.46;
-    let map_pt = |x: f32, y: f32| -> Pos2 { pos2(origin_x + x * scale, origin_y + y * scale) };
     // 左侧渐隐因子（模拟原型 CSS `mask-image: linear-gradient(90deg, transparent, #000 22%)`）
-    let fade_x = |x: f32| -> f32 { ((x - 16.0) / 140.0).clamp(0.0, 1.0) };
+    let fade_x = |pt: Pos2| -> f32 {
+        let rel = (pt.x - rect.left()) / rect.width().max(1.0);
+        if is_narrow {
+            ((rel - 0.38) / 0.32).clamp(0.18, 1.0)
+        } else {
+            ((rel - 0.32) / 0.24).clamp(0.0, 1.0)
+        }
+    };
 
-    // 4) 星点背景
+    // 4) 星点背景（铺满右侧深空区域）
     for st in &geom.stars {
-        let fx = fade_x(st.x);
-        if fx <= 0.02 {
+        let pt = pos2(
+            rect.left() + (0.28 + 0.72 * (st.x / CANVAS_W)) * rect.width(),
+            rect.top() + (st.y / CANVAS_H) * rect.height(),
+        );
+        let fx = fade_x(pt);
+        if fx <= 0.04 {
             continue;
         }
         let col = Color32::from_rgba_unmultiplied(
@@ -380,15 +411,13 @@ pub fn paint_hero_sky_and_globe(ui: &Ui, rect: Rect, animate: bool, rounding: f3
             st.color.b(),
             (st.color.a() as f32 * fx) as u8,
         );
-        painter.circle_filled(map_pt(st.x, st.y), (st.r * scale).max(0.6), col);
+        painter.circle_filled(pt, (st.r * scale * 1.15).max(0.6), col);
     }
 
     // 5) 地球外圈大气发光晕 + 球体明暗渐变
-    let g_center = map_pt(GLOBE_CX, GLOBE_CY);
-    let g_radius = GLOBE_R * scale;
     for step in (1..=10).rev() {
         let frac = step as f32 / 10.0;
-        let r_ring = g_radius + 50.0 * scale * frac;
+        let r_ring = g_radius + HALO_EXTRA * scale * frac;
         let alpha = ((1.0 - frac).powf(1.6) * 44.0) as u8;
         painter.circle_filled(
             g_center,
@@ -435,7 +464,8 @@ pub fn paint_hero_sky_and_globe(ui: &Ui, rect: Rect, animate: bool, rounding: f3
 
     // 7) Natural Earth 点阵大陆
     for dot in &geom.land_dots {
-        let fx = fade_x(dot.x);
+        let pt = map_pt(dot.x, dot.y);
+        let fx = fade_x(pt);
         if fx <= 0.05 {
             continue;
         }
@@ -445,7 +475,7 @@ pub fn paint_hero_sky_and_globe(ui: &Ui, rect: Rect, animate: bool, rounding: f3
             dot.color.b(),
             (dot.color.a() as f32 * fx) as u8,
         );
-        painter.circle_filled(map_pt(dot.x, dot.y), (dot.r * scale).max(0.65), col);
+        painter.circle_filled(pt, (dot.r * scale).max(0.65), col);
     }
 
     // 8) 5 条环境轨道大弧线
@@ -574,22 +604,66 @@ pub fn paint_hero_sky_and_globe(ui: &Ui, rect: Rect, animate: bool, rounding: f3
         }
     }
 
-    // 11) 左侧柔和深色遮罩（保证浅色/深色模式下白色主标题对比度始终 > 10:1）
-    let scrim_w = rect.width() * 0.52;
-    let scrim_strips = 10usize;
-    let sw = scrim_w / scrim_strips as f32;
-    for s in 0..scrim_strips {
-        let t = s as f32 / scrim_strips as f32;
-        let a = ((1.0 - t).powf(1.5) * 95.0) as u8;
-        let seg = Rect::from_min_max(
-            pos2(rect.left() + s as f32 * sw, rect.top()),
-            pos2(rect.left() + (s + 1) as f32 * sw + 1.0, rect.bottom()),
-        );
-        painter.rect_filled(
-            seg,
-            Rounding::ZERO,
-            Color32::from_rgba_unmultiplied(8, 19, 48, a),
-        );
+    // 11) 深色文字护眼渐变遮罩（N1 窄屏加强双轴暗化遮罩，确保白字与免责声明在地球亮部达 WCAG 正文对比度）
+    if is_narrow {
+        // 水平渐变：左侧 0..92% 渐隐（前 64% 高不透明深蓝底，彻底隔离亮蓝地球与白色正文），右侧仍清晰可见发光球体
+        let scrim_w = rect.width() * 0.92;
+        let scrim_strips = 20usize;
+        let sw = scrim_w / scrim_strips as f32;
+        for s in 0..scrim_strips {
+            let t = (s as f32 + 0.5) / scrim_strips as f32;
+            let strength = if t < 0.60 {
+                0.95 - t * 0.08
+            } else {
+                ((1.0 - t) / 0.40).powf(1.25) * 0.90
+            };
+            let a = (strength.clamp(0.0, 0.96) * 255.0) as u8;
+            let seg = Rect::from_min_max(
+                pos2(rect.left() + s as f32 * sw, rect.top()),
+                pos2(
+                    (rect.left() + (s + 1) as f32 * sw + 1.0).min(rect.right()),
+                    rect.bottom(),
+                ),
+            );
+            painter.rect_filled(
+                seg,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(10, 22, 52, a),
+            );
+        }
+        // 底部向上暗化渐变：保护免责声明小字可读性
+        let bot_h = rect.height() * 0.42;
+        let bot_strips = 10usize;
+        let sh = bot_h / bot_strips as f32;
+        for s in 0..bot_strips {
+            let t = (s as f32 + 0.5) / bot_strips as f32;
+            let a = ((1.0 - t).powf(1.4) * 205.0) as u8;
+            let y1 = rect.bottom() - s as f32 * sh;
+            let y0 = (y1 - sh - 1.0).max(rect.top());
+            let seg = Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1));
+            painter.rect_filled(
+                seg,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(8, 18, 44, a),
+            );
+        }
+    } else {
+        let scrim_w = rect.width() * 0.56;
+        let scrim_strips = 12usize;
+        let sw = scrim_w / scrim_strips as f32;
+        for s in 0..scrim_strips {
+            let t = s as f32 / scrim_strips as f32;
+            let a = ((1.0 - t).powf(1.5) * 110.0) as u8;
+            let seg = Rect::from_min_max(
+                pos2(rect.left() + s as f32 * sw, rect.top()),
+                pos2(rect.left() + (s + 1) as f32 * sw + 1.0, rect.bottom()),
+            );
+            painter.rect_filled(
+                seg,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(8, 19, 48, a),
+            );
+        }
     }
 
     // 12) 内侧玻璃高光细边框
